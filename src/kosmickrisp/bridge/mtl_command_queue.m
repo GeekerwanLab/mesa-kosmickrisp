@@ -93,10 +93,12 @@ mtl_command_queue_commit(mtl_command_queue *queue,
                          mtl_command_buffer **command_buffers, uint32_t count,
                          mtl_commit_options *options)
 {
-   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
-   id<MTL4CommandBuffer> *cmds = (id<MTL4CommandBuffer> *)command_buffers;
-   MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
-   [q commit:cmds count:count options:opt];
+   @autoreleasepool {
+      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+      id<MTL4CommandBuffer> *cmds = (id<MTL4CommandBuffer> *)command_buffers;
+      MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
+      [q commit:cmds count:count options:opt];
+   }
 }
 
 void

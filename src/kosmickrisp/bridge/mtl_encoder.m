@@ -81,7 +81,8 @@ struct kk_cenc_imps {
    kk_enc_barrier_enc_imp fn_barrier;
 };
 
-static _Atomic(int) g_kk_enc_imp_mode = -1;
+static pthread_once_t g_kk_enc_imp_once = PTHREAD_ONCE_INIT;
+static _Atomic(int) g_kk_enc_imp_mode = 1;
 static pthread_mutex_t g_kk_renc_imp_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic(Class) g_kk_renc_cls = NULL;
 static struct kk_renc_imps g_kk_renc_imps;
@@ -90,16 +91,19 @@ static pthread_mutex_t g_kk_cenc_imp_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic(Class) g_kk_cenc_cls = NULL;
 static struct kk_cenc_imps g_kk_cenc_imps;
 
+static void
+kk_enc_imp_cache_env_init(void)
+{
+   const char *env = getenv("MADEIRA_KK_IMP_CACHE");
+   int mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   atomic_store_explicit(&g_kk_enc_imp_mode, mode, memory_order_relaxed);
+}
+
 static inline bool
 kk_enc_imp_cache_enabled(void)
 {
-   int mode = atomic_load_explicit(&g_kk_enc_imp_mode, memory_order_relaxed);
-   if (__builtin_expect(mode < 0, 0)) {
-      const char *env = getenv("MADEIRA_KK_IMP_CACHE");
-      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
-      atomic_store_explicit(&g_kk_enc_imp_mode, mode, memory_order_relaxed);
-   }
-   return mode != 0;
+   pthread_once(&g_kk_enc_imp_once, kk_enc_imp_cache_env_init);
+   return atomic_load_explicit(&g_kk_enc_imp_mode, memory_order_relaxed) != 0;
 }
 
 static inline IMP
@@ -116,9 +120,11 @@ kk_lookup_direct_imp(Class cls, SEL sel)
 static inline const struct kk_renc_imps *
 kk_get_renc_imps(id<MTL4RenderCommandEncoder> enc)
 {
-   if (__builtin_expect(!kk_enc_imp_cache_enabled(), 0))
+   if (__builtin_expect(!enc || !kk_enc_imp_cache_enabled(), 0))
       return NULL;
    Class cls = object_getClass(enc);
+   if (__builtin_expect(!cls, 0))
+      return NULL;
    Class cached = atomic_load_explicit(&g_kk_renc_cls, memory_order_acquire);
    if (__builtin_expect(cls == cached, 1))
       return &g_kk_renc_imps;
@@ -175,9 +181,11 @@ kk_get_renc_imps(id<MTL4RenderCommandEncoder> enc)
 static inline const struct kk_cenc_imps *
 kk_get_cenc_imps(id<MTL4ComputeCommandEncoder> enc)
 {
-   if (__builtin_expect(!kk_enc_imp_cache_enabled(), 0))
+   if (__builtin_expect(!enc || !kk_enc_imp_cache_enabled(), 0))
       return NULL;
    Class cls = object_getClass(enc);
+   if (__builtin_expect(!cls, 0))
+      return NULL;
    Class cached = atomic_load_explicit(&g_kk_cenc_cls, memory_order_acquire);
    if (__builtin_expect(cls == cached, 1))
       return &g_kk_cenc_imps;

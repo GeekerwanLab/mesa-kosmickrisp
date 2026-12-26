@@ -17,30 +17,36 @@
 
 typedef void (*kk_arg_set_addr_imp)(id, SEL, uint64_t, NSUInteger);
 
-static _Atomic(int) g_kk_arg_imp_mode = -1;
+static pthread_once_t g_kk_arg_imp_once = PTHREAD_ONCE_INIT;
+static _Atomic(int) g_kk_arg_imp_mode = 1;
 static pthread_mutex_t g_kk_arg_imp_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic(Class) g_kk_arg_cls = NULL;
 static SEL g_kk_arg_sel_set_addr = NULL;
 static kk_arg_set_addr_imp g_kk_arg_fn_set_addr = NULL;
 
+static void
+kk_arg_imp_cache_env_init(void)
+{
+   const char *env = getenv("MADEIRA_KK_IMP_CACHE");
+   int mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+   atomic_store_explicit(&g_kk_arg_imp_mode, mode, memory_order_relaxed);
+}
+
 static inline bool
 kk_arg_imp_cache_enabled(void)
 {
-   int mode = atomic_load_explicit(&g_kk_arg_imp_mode, memory_order_relaxed);
-   if (__builtin_expect(mode < 0, 0)) {
-      const char *env = getenv("MADEIRA_KK_IMP_CACHE");
-      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
-      atomic_store_explicit(&g_kk_arg_imp_mode, mode, memory_order_relaxed);
-   }
-   return mode != 0;
+   pthread_once(&g_kk_arg_imp_once, kk_arg_imp_cache_env_init);
+   return atomic_load_explicit(&g_kk_arg_imp_mode, memory_order_relaxed) != 0;
 }
 
 static inline kk_arg_set_addr_imp
 kk_get_arg_set_addr_imp(id<MTL4ArgumentTable> table)
 {
-   if (__builtin_expect(!kk_arg_imp_cache_enabled(), 0))
+   if (__builtin_expect(!table || !kk_arg_imp_cache_enabled(), 0))
       return NULL;
    Class cls = object_getClass(table);
+   if (__builtin_expect(!cls, 0))
+      return NULL;
    Class cached = atomic_load_explicit(&g_kk_arg_cls, memory_order_acquire);
    if (__builtin_expect(cls == cached, 1))
       return g_kk_arg_fn_set_addr;
@@ -48,12 +54,13 @@ kk_get_arg_set_addr_imp(id<MTL4ArgumentTable> table)
       pthread_mutex_lock(&g_kk_arg_imp_lock);
       if (atomic_load_explicit(&g_kk_arg_cls, memory_order_relaxed) == NULL) {
          SEL sel = @selector(setAddress:atIndex:);
-         IMP imp = class_getMethodImplementation(cls, sel);
-         if (imp && imp != _objc_msgForward &&
-             class_respondsToSelector(cls, sel)) {
-            g_kk_arg_sel_set_addr = sel;
-            g_kk_arg_fn_set_addr = (kk_arg_set_addr_imp)imp;
-            atomic_store_explicit(&g_kk_arg_cls, cls, memory_order_release);
+         if (class_respondsToSelector(cls, sel)) {
+            IMP imp = class_getMethodImplementation(cls, sel);
+            if (imp && imp != _objc_msgForward) {
+               g_kk_arg_sel_set_addr = sel;
+               g_kk_arg_fn_set_addr = (kk_arg_set_addr_imp)imp;
+               atomic_store_explicit(&g_kk_arg_cls, cls, memory_order_release);
+            }
          }
       }
       pthread_mutex_unlock(&g_kk_arg_imp_lock);

@@ -468,7 +468,19 @@ vk_pipeline_cache_maybe_auto_prune(struct vk_pipeline_cache *cache)
        !cache->has_object_cache || !use_disk_cache(cache))
       return;
 
+   static int64_t last_pressure_sample_ns = 0;
+   static uint64_t cached_pressure_mb = 0;
    int64_t now_ns = os_time_get_nano();
+   int64_t last_sample = __atomic_load_n(&last_pressure_sample_ns, __ATOMIC_RELAXED);
+   uint64_t phys_sampled = __atomic_load_n(&cached_pressure_mb, __ATOMIC_RELAXED);
+   if (now_ns - last_sample >= 1000000000LL &&
+       __atomic_compare_exchange_n(&last_pressure_sample_ns, &last_sample,
+                                   now_ns, false, __ATOMIC_RELAXED,
+                                   __ATOMIC_RELAXED)) {
+      phys_sampled = kk_pc_phys_footprint_mb();
+      __atomic_store_n(&cached_pressure_mb, phys_sampled, __ATOMIC_RELAXED);
+   }
+
    struct set *prune_set = NULL;
    uint64_t phys_before = 0;
    const char *reason = NULL;
@@ -482,10 +494,10 @@ vk_pipeline_cache_maybe_auto_prune(struct vk_pipeline_cache *cache)
                  (now_ns - cache->last_prune_ns) >= KK_AUTO_PRUNE_INTERVAL_NS) {
          reason = "auto-time";
       } else if (entries >= 512 &&
-                 (now_ns - cache->last_prune_ns) > 15LL * 1000000000LL) {
-         phys_before = kk_pc_phys_footprint_mb();
-         if (phys_before > 6500)
-            reason = "auto-pressure";
+                 (now_ns - cache->last_prune_ns) > 15LL * 1000000000LL &&
+                 phys_sampled > 6500) {
+         phys_before = phys_sampled;
+         reason = "auto-pressure";
       }
       if (reason != NULL)
          prune_set = vk_pipeline_cache_swap_prune_locked(cache, now_ns);

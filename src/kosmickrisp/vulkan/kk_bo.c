@@ -226,6 +226,13 @@ kk_bo_slab_alloc_tiny(struct kk_device *dev, struct vk_object_base *log_obj,
       }
       slab->gpu_base = mtl_buffer_get_gpu_address(slab->shared_buf);
       slab->cpu_base = mtl_get_contents(slab->shared_buf);
+      if (!slab->cpu_base || !slab->gpu_base) {
+         mtl_release(slab->shared_buf);
+         mtl_release(slab->heap);
+         FREE(slab);
+         FREE(bo);
+         return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
+      }
       slab->slot_size = KK_BO_SLAB_SLOT_TINY;
       slab->slot_count = KK_BO_SLAB_TINY_SLOTS;
       slab->free_bits[0] = ~1ull;
@@ -246,6 +253,7 @@ kk_bo_slab_alloc_tiny(struct kk_device *dev, struct vk_object_base *log_obj,
    bo->size_B = KK_BO_SLAB_SLOT_TINY;
    bo->gpu = slab->gpu_base + (uint64_t)slot * KK_BO_SLAB_SLOT_TINY;
    bo->cpu = (uint8_t *)slab->cpu_base + (uint64_t)slot * KK_BO_SLAB_SLOT_TINY;
+   memset(bo->cpu, 0, KK_BO_SLAB_SLOT_TINY);
    bo->slab = slab;
    bo->slab_slot = slot;
    *bo_out = bo;

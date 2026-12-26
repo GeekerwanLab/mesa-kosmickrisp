@@ -462,28 +462,58 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * query reset already zeroed its slots. */
    mtl_render_pass_descriptor_set_visibility_accumulate(pass_descriptor, true);
 
-   /* Store descriptor in case we need to restart the pass at pipeline barrier,
-    * but force loads (skipping Memoryless attachments, which cannot Load). */
+   if (render->has_memoryless_att &&
+       (render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                         VK_RENDERING_RESUMING_BIT))) {
+      static uint32_t warned = 0u;
+      if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
+         fprintf(stderr,
+                 "[kk-memoryless] warning: suspending/resuming on memoryless "
+                 "pass cannot preserve tile contents\n");
+   }
+   if (render->has_memoryless_att && !is_whole_framebuffer) {
+      for (uint32_t i = 0; i < render->color_att_count; i++) {
+         if (render->color_att[i].is_memoryless &&
+             render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE) {
+            static uint32_t warned = 0u;
+            if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
+               fprintf(stderr,
+                       "[kk-memoryless] warning: partial renderArea MSAA "
+                       "resolve on memoryless color attachment\n");
+            break;
+         }
+      }
+   }
+
+   /* Store descriptor in case we need to restart the pass at pipeline barrier.
+    * Normal attachments force LOAD; Memoryless attachments cannot LOAD and must
+    * switch to DONT_CARE so a forced split never re-clears mid-pass. */
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       const struct kk_image_view *iview = render->color_att[i].iview;
-      if (!iview || render->color_att[i].is_memoryless)
+      if (!iview)
          continue;
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
       mtl_render_pass_attachment_descriptor_set_load_action(
-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+         attachment_descriptor,
+         render->color_att[i].is_memoryless ? MTL_LOAD_ACTION_DONT_CARE
+                                            : MTL_LOAD_ACTION_LOAD);
    }
-   if (render->depth_att.iview && !render->depth_att.is_memoryless) {
+   if (render->depth_att.iview) {
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_depth_attachment(pass_descriptor);
       mtl_render_pass_attachment_descriptor_set_load_action(
-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+         attachment_descriptor,
+         render->depth_att.is_memoryless ? MTL_LOAD_ACTION_DONT_CARE
+                                         : MTL_LOAD_ACTION_LOAD);
    }
-   if (render->stencil_att.iview && !render->stencil_att.is_memoryless) {
+   if (render->stencil_att.iview) {
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_stencil_attachment(pass_descriptor);
       mtl_render_pass_attachment_descriptor_set_load_action(
-         attachment_descriptor, MTL_LOAD_ACTION_LOAD);
+         attachment_descriptor,
+         render->stencil_att.is_memoryless ? MTL_LOAD_ACTION_DONT_CARE
+                                           : MTL_LOAD_ACTION_LOAD);
    }
    cmd->state.gfx.need_to_start_render_pass = no_framebuffer;
 

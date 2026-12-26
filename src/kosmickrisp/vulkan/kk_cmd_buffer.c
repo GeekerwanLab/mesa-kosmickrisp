@@ -26,21 +26,25 @@
 #include "vk_format.h"
 #include "vk_pipeline_layout.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
-static int g_kk_state_dedup_mode = -1;
+static pthread_once_t g_kk_state_dedup_once = PTHREAD_ONCE_INIT;
+static bool g_kk_state_dedup_enabled = true;
+
+static void
+kk_state_dedup_env_init(void)
+{
+   const char *env = getenv("MADEIRA_KK_STATE_DEDUP");
+   g_kk_state_dedup_enabled = !(env && env[0] == '0' && env[1] == '\0');
+}
 
 bool
 kk_state_dedup_enabled(void)
 {
-   int mode = __atomic_load_n(&g_kk_state_dedup_mode, __ATOMIC_RELAXED);
-   if (__builtin_expect(mode < 0, 0)) {
-      const char *env = getenv("MADEIRA_KK_STATE_DEDUP");
-      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
-      __atomic_store_n(&g_kk_state_dedup_mode, mode, __ATOMIC_RELAXED);
-   }
-   return mode != 0;
+   pthread_once(&g_kk_state_dedup_once, kk_state_dedup_env_init);
+   return g_kk_state_dedup_enabled;
 }
 
 static void
@@ -207,6 +211,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
    memset(&cmd->state, 0, sizeof(cmd->state));
    cmd->uses_heap = false;
    cmd->uses_occlusion = false;
+   cmd->uses_alias = false;
 }
 
 static void
@@ -357,7 +362,8 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
          static uint32_t warned = 0u;
          if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
             fprintf(stderr,
-                    "[kk-memoryless] warning: forced split on memoryless pass\n");
+                    "[kk-memoryless] warning: forced split on memoryless pass "
+                    "(restart uses DONT_CARE, tile contents cannot be preserved)\n");
       }
       kk_apply_attachment_store_ops(cmd, true);
       cs_end(cmd);
@@ -383,17 +389,14 @@ static void
 end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder,
             bool is_render)
 {
-   const bool alias = cmd->uses_heap || cmd->uses_occlusion;
+   const bool alias = cmd->uses_heap || cmd->uses_occlusion || cmd->uses_alias;
    if (!mtl_light_barriers_enabled()) {
       mtl_barrier_after_stages_opts(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL, true);
    } else {
       const enum mtl_stages after_stages =
          is_render ? (MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT)
                    : (MTL_STAGE_DISPATCH | MTL_STAGE_BLIT);
-      const enum mtl_stages before_queue_stages =
-         MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH |
-         MTL_STAGE_BLIT;
-      mtl_barrier_after_stages_opts(encoder, after_stages, before_queue_stages,
+      mtl_barrier_after_stages_opts(encoder, after_stages, MTL_STAGE_ALL,
                                     alias);
    }
    mtl_end_encoding(encoder);
@@ -496,8 +499,16 @@ kk_barrier_touches_attachment(const struct kk_rendering_state *render,
    if (render->depth_att.iview &&
        render->depth_att.iview->vk.image == &target->vk)
       return true;
+   if (render->depth_att.resolve_iview &&
+       render->depth_att.resolve_iview->vk.image == &target->vk)
+      return true;
    if (render->stencil_att.iview &&
        render->stencil_att.iview->vk.image == &target->vk)
+      return true;
+   if (render->stencil_att.resolve_iview &&
+       render->stencil_att.resolve_iview->vk.image == &target->vk)
+      return true;
+   if (target->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT)
       return true;
    return false;
 }
@@ -555,10 +566,13 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
    }
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
       const VkImageMemoryBarrier2 *imb = &dep->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(kk_image, target, imb->image);
       if (!light || has_global ||
           kk_barrier_touches_attachment(render, imb->image) ||
+          (target && (target->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT)) ||
           (imb->srcAccessMask & (VK_ACCESS_2_SHADER_WRITE_BIT |
-                                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT))) {
+                                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                                 VK_ACCESS_2_MEMORY_WRITE_BIT))) {
          src |= imb->srcAccessMask;
          dst |= imb->dstAccessMask;
       }
@@ -667,7 +681,26 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
    const bool light = mtl_light_barriers_enabled();
-   const bool alias = cmd->uses_heap || cmd->uses_occlusion;
+
+   const VkAccessFlags2 write_bits =
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      VK_ACCESS_2_MEMORY_WRITE_BIT;
+   for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *imb =
+         &pDependencyInfo->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(kk_image, target, imb->image);
+      if (target && (imb->srcAccessMask & write_bits) &&
+          (target->vk.create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
+                                      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))) {
+         cmd->uses_alias = true;
+         break;
+      }
+   }
+   const bool alias = cmd->uses_heap || cmd->uses_occlusion || cmd->uses_alias;
 
    if (cmd->metal.render) {
       /* With MADEIRA_KK_LIGHT_BARRIERS enabled, avoid blindly splitting MSAA
@@ -681,7 +714,8 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
             static uint32_t warned = 0u;
             if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
                fprintf(stderr,
-                       "[kk-memoryless] warning: forced split on memoryless pass\n");
+                       "[kk-memoryless] warning: forced split on memoryless pass "
+                       "(restart uses DONT_CARE, tile contents cannot be preserved)\n");
          }
          kk_apply_attachment_store_ops(cmd, true);
          cs_end(cmd);
@@ -1137,8 +1171,16 @@ kk_get_attachment_store_op(const struct kk_attachment *attachment,
       attachment, rendering_to_whole_framebuffer, aspect);
 
    if (attachment->is_memoryless) {
-      return renderpass_resolve ? MTL_STORE_ACTION_MULTISAMPLE_RESOLVE
-                                : MTL_STORE_ACTION_DONT_CARE;
+      if (renderpass_resolve)
+         return MTL_STORE_ACTION_MULTISAMPLE_RESOLVE;
+      if (attachment->resolve_mode != VK_RESOLVE_MODE_NONE) {
+         static uint32_t warned = 0u;
+         if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
+            fprintf(stderr,
+                    "[kk-memoryless] warning: non-renderpass resolve on "
+                    "memoryless attachment cannot store for meta resolve\n");
+      }
+      return MTL_STORE_ACTION_DONT_CARE;
    }
 
    force_store |=

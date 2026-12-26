@@ -680,9 +680,18 @@ kk_image_can_be_memoryless(const VkImageCreateInfo *pCreateInfo)
    if (pformat == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
       return false;
 
-   if ((pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
-       !kk_image_views_keep_layout(pCreateInfo))
+   if (vk_format_get_plane_count(pCreateInfo->format) != 1u)
       return false;
+
+   /* Memoryless textures forbid MTLTextureUsagePixelFormatView, so reject
+    * mutable format unless an explicit single-format list matches the image. */
+   if (pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+      const VkImageFormatListCreateInfo *format_list =
+         vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+      if (!format_list || format_list->viewFormatCount != 1u ||
+          format_list->pViewFormats[0] != pCreateInfo->format)
+         return false;
+   }
 
    return true;
 }
@@ -691,14 +700,15 @@ static VkResult
 kk_image_init(struct kk_device *dev, struct kk_image *image,
               const VkImageCreateInfo *pCreateInfo)
 {
-   /* Check eligibility against raw pCreateInfo->usage BEFORE MSAA attachments
-    * get VK_IMAGE_USAGE_SAMPLED_BIT appended below. */
-   image->memoryless = kk_image_can_be_memoryless(pCreateInfo);
+   /* Record eligibility against raw pCreateInfo->usage BEFORE MSAA attachments
+    * get VK_IMAGE_USAGE_SAMPLED_BIT appended below. Actual memoryless backing is
+    * committed only when vkBindImageMemory binds LAZILY_ALLOCATED memory. */
+   image->memoryless_eligible = kk_image_can_be_memoryless(pCreateInfo);
+   image->memoryless = false;
 
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
 
-   if (!image->memoryless &&
-       (image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+   if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
        image->vk.samples > 1) {
       image->vk.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -848,7 +858,7 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
       }
    }
 
-   if (!image->memoryless) {
+   if (!image->memoryless_eligible) {
       for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
          if (pdev->mem_types[i].propertyFlags &
              VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
@@ -1031,8 +1041,14 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
                                &plane_align_B);
    *offset_B = align64(*offset_B, plane_align_B);
 
-   if (!plane->layout.memoryless && mem->bo->is_lazy)
+   if (!image->memoryless_eligible && mem->bo->is_lazy)
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   if (image->memoryless_eligible && mem->bo->is_lazy) {
+      image->memoryless = true;
+      plane->layout.memoryless = true;
+      plane->layout.usage = MTL_TEXTURE_USAGE_RENDER_TARGET;
+   }
 
    assert(plane->layout.linear || plane->layout.memoryless ||
           mem->bo->mtl_handle);

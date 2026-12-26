@@ -23,6 +23,8 @@
 
 #include "vk_command_buffer.h"
 
+#include <string.h>
+
 #include <stdio.h>
 
 struct kk_query_pool;
@@ -324,6 +326,8 @@ struct kk_cmd_buffer {
    bool uses_heap;
    /* Does the command buffer use occlusion queries requiring alias visibility? */
    bool uses_occlusion;
+   /* Does the command buffer touch aliased/mutable images requiring alias visibility? */
+   bool uses_alias;
    /* Set at vkBeginCommandBuffer. One-time-submit buffers skip command
     * enqueueing in the trampolines since they can never be replayed. */
    bool one_time_submit;
@@ -379,6 +383,9 @@ kk_cmd_buffer_dirty_all_gfx(struct kk_cmd_buffer *cmd)
    cmd->state.dirty_shaders = ~0u;
    cmd->state.gfx.dirty = ~0u;
    cmd->state.gfx.descriptors.root_dirty = true;
+
+   /* Invalidate encoder state cache so meta-ops/dirty calls cannot leave stale state. */
+   memset(&cmd->enc_cache, 0, sizeof(cmd->enc_cache));
 
    /* We just flushed out the heap use. If we want to use it again, we'll need
     * to queue a free for it again.

@@ -432,10 +432,15 @@ kk_compile_library_rotating(id<MTL4Compiler> fallback,
 
    pthread_rwlock_t _captureLock;
    pthread_mutex_t _stateLock;
-   pthread_mutex_t _flushLock;
    pthread_cond_t _flushCond;
    dispatch_queue_t _flushQueue;
    BOOL _flushInFlight;
+
+   id<MTL4PipelineDataSetSerializer> _inflightSerializer;
+   id<MTL4Compiler> _inflightCompiler;
+   NSUInteger _inflightCount;
+   NSUInteger _inflightChunkIdx;
+   uint64_t _inflightBytesNow;
 
    NSMutableArray<id<MTL4Archive>> *_archives;
    NSArray<id<MTL4Archive>> *_snapshot;
@@ -624,7 +629,6 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
    _dirPath = [dirPath copy];
    pthread_rwlock_init(&_captureLock, NULL);
    pthread_mutex_init(&_stateLock, NULL);
-   pthread_mutex_init(&_flushLock, NULL);
    pthread_cond_init(&_flushCond, NULL);
    _flushQueue = dispatch_queue_create("com.madeira.kk.archive-flush", DISPATCH_QUEUE_SERIAL);
 
@@ -679,13 +683,16 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
    if (_archives.count > 0)
       __atomic_fetch_sub(&g_archive_chunks, (uint64_t)_archives.count, __ATOMIC_RELAXED);
    [_snapshot release];
+   [_inflightSerializer release];
+   _inflightSerializer = nil;
+   [_inflightCompiler release];
+   _inflightCompiler = nil;
    [_archives release];
    [_dirPath release];
    [_device release];
    pthread_rwlock_destroy(&_captureLock);
    pthread_cond_destroy(&_flushCond);
    pthread_mutex_destroy(&_stateLock);
-   pthread_mutex_destroy(&_flushLock);
    [super dealloc];
 }
 
@@ -872,9 +879,25 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
    }
 
    pthread_mutex_lock(&_stateLock);
-   _flushInFlight = NO;
+   __atomic_store_n(&_flushInFlight, NO, __ATOMIC_RELEASE);
    pthread_cond_broadcast(&_flushCond);
    pthread_mutex_unlock(&_stateLock);
+}
+
+- (void)_writeInflightDetached
+{
+   id<MTL4PipelineDataSetSerializer> oldSer = _inflightSerializer;
+   id<MTL4Compiler> oldComp = _inflightCompiler;
+   NSUInteger count = _inflightCount;
+   NSUInteger chunkIdx = _inflightChunkIdx;
+   uint64_t bytesNow = _inflightBytesNow;
+   _inflightSerializer = nil;
+   _inflightCompiler = nil;
+   [self _writeDetachedSerializer:oldSer
+                         compiler:oldComp
+                            count:count
+                         chunkIdx:chunkIdx
+                         bytesNow:bytesNow];
 }
 
 - (void)flushForce:(BOOL)force
@@ -885,6 +908,11 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
    BOOL useAsync = !force && kk_async_archive_is_enabled() && _flushQueue != nil;
    NSUInteger threshold = force ? 1 : _chunkLimit;
 
+   /* Sample task_info outside _stateLock to avoid blocking archive readers. */
+   uint64_t physMB = 0;
+   if (!force && __atomic_load_n(&_flushInFlight, __ATOMIC_ACQUIRE))
+      physMB = kk_phys_footprint_mb();
+
    pthread_mutex_lock(&_stateLock);
    if (force) {
       /* Drain any in-flight async flush first so bytesNow and archives are final. */
@@ -893,8 +921,7 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
    } else if (_flushInFlight) {
       /* Single in-flight backpressure: wait only at 2x chunk limit or > 6500 MB. */
       BOOL backpressure = !_diskCapReached &&
-                          (_pendingCount >= _chunkLimit * 2 ||
-                           kk_phys_footprint_mb() > 6500);
+                          (_pendingCount >= _chunkLimit * 2 || physMB > 6500);
       if (!backpressure) {
          pthread_mutex_unlock(&_stateLock);
          return;
@@ -924,7 +951,7 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
       return;
    }
    /* Claim the single flush slot before releasing _stateLock. */
-   _flushInFlight = YES;
+   __atomic_store_n(&_flushInFlight, YES, __ATOMIC_RELEASE);
    pthread_mutex_unlock(&_stateLock);
 
    /* Detach old serializer/compiler under write lock so workers resume immediately. */
@@ -954,15 +981,19 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
    pthread_rwlock_unlock(&_captureLock);
 
    if (useAsync && !__atomic_load_n(&g_archive_exiting, __ATOMIC_RELAXED)) {
+      /* Transfer detached ownership to ivars so the MRR block only captures
+       * self; otherwise _Block_copy keeps oldSer/oldComp alive across
+       * newArchiveWithURL: and doubles peak memory. */
+      _inflightSerializer = oldSer;
+      _inflightCompiler = oldComp;
+      _inflightCount = count;
+      _inflightChunkIdx = chunkIdx;
+      _inflightBytesNow = bytesNow;
       pthread_mutex_lock(&_stateLock);
       _asyncFlushes++;
       pthread_mutex_unlock(&_stateLock);
       dispatch_async(_flushQueue, ^{
-         [self _writeDetachedSerializer:oldSer
-                               compiler:oldComp
-                                  count:count
-                               chunkIdx:chunkIdx
-                               bytesNow:bytesNow];
+         [self _writeInflightDetached];
       });
    } else {
       [self _writeDetachedSerializer:oldSer
