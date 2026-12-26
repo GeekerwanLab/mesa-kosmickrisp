@@ -257,6 +257,26 @@ struct kk_ts_stage_entry {
    uint32_t index;
 };
 
+struct kk_render_enc_cache {
+   bool pso_valid;
+   bool ds_valid;
+   mtl_render_pipeline_state *pso;
+   mtl_depth_stencil_state *ds;
+   uint32_t vp_count;
+   struct mtl_viewport viewports[KK_MAX_VIEWPORTS];
+   uint32_t scissor_count;
+   struct mtl_scissor_rect scissors[KK_MAX_VIEWPORTS];
+   bool cull_valid, winding_valid, fill_valid, clip_valid, bias_valid;
+   bool bounds_valid, stencil_ref_valid;
+   enum mtl_cull_mode cull;
+   enum mtl_winding winding;
+   enum mtl_triangle_fill_mode fill;
+   enum mtl_depth_clip_mode clip;
+   float bias_const, bias_slope, bias_clamp;
+   float bounds_min, bounds_max;
+   uint32_t stencil_front, stencil_back;
+};
+
 struct kk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -295,6 +315,7 @@ struct kk_cmd_buffer {
    } state;
 
    struct kk_uploader uploader;
+   struct kk_render_enc_cache enc_cache;
 
    /* Owned large BOs */
    struct util_dynarray large_bos;
@@ -342,6 +363,7 @@ kk_get_descriptors_state(struct kk_cmd_buffer *cmd,
    }
 };
 
+bool kk_state_dedup_enabled(void);
 void cs_start_render(struct kk_cmd_buffer *cmd);
 mtl_render_encoder *cs_get_render(struct kk_cmd_buffer *cmd);
 mtl_compute_encoder *cs_get_compute(struct kk_cmd_buffer *cmd);

@@ -26,6 +26,23 @@
 #include "vk_format.h"
 #include "vk_pipeline_layout.h"
 
+#include <stdlib.h>
+#include <string.h>
+
+static int g_kk_state_dedup_mode = -1;
+
+bool
+kk_state_dedup_enabled(void)
+{
+   int mode = __atomic_load_n(&g_kk_state_dedup_mode, __ATOMIC_RELAXED);
+   if (__builtin_expect(mode < 0, 0)) {
+      const char *env = getenv("MADEIRA_KK_STATE_DEDUP");
+      mode = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+      __atomic_store_n(&g_kk_state_dedup_mode, mode, __ATOMIC_RELAXED);
+   }
+   return mode != 0;
+}
+
 static void
 kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
                          struct kk_descriptor_state *desc)
@@ -289,6 +306,7 @@ cs_start_render(struct kk_cmd_buffer *cmd)
 
    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
       cmd->metal.cmd_buf, state->render_pass_descriptor);
+   memset(&cmd->enc_cache, 0, sizeof(cmd->enc_cache));
 
    kk_encoder_update_debug(cmd, cmd->metal.render);
    /* Starting a new render pass means we already flushed and no barrier is

@@ -761,6 +761,209 @@ kk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
    }
 }
 
+static inline void
+kk_enc_set_scissor_rects(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
+                         struct mtl_scissor_rect *rects, uint32_t count)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled() && count <= KK_MAX_VIEWPORTS) {
+      if (c->scissor_count == count &&
+          memcmp(c->scissors, rects, count * sizeof(rects[0])) == 0)
+         return;
+      mtl_set_scissor_rects(enc, rects, count);
+      c->scissor_count = count;
+      memcpy(c->scissors, rects, count * sizeof(rects[0]));
+      return;
+   }
+   c->scissor_count = 0u;
+   mtl_set_scissor_rects(enc, rects, count);
+}
+
+static inline void
+kk_enc_set_viewports(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
+                     struct mtl_viewport *viewports, uint32_t count)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled() && count <= KK_MAX_VIEWPORTS) {
+      if (c->vp_count == count &&
+          memcmp(c->viewports, viewports, count * sizeof(viewports[0])) == 0)
+         return;
+      mtl_set_viewports(enc, viewports, count);
+      c->vp_count = count;
+      memcpy(c->viewports, viewports, count * sizeof(viewports[0]));
+      return;
+   }
+   c->vp_count = 0u;
+   mtl_set_viewports(enc, viewports, count);
+}
+
+static inline void
+kk_enc_set_pipeline_state(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
+                          mtl_render_pipeline_state *pso)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled()) {
+      if (c->pso_valid && c->pso == pso)
+         return;
+      mtl_render_set_pipeline_state(enc, pso);
+      c->pso_valid = true;
+      c->pso = pso;
+      return;
+   }
+   c->pso_valid = false;
+   mtl_render_set_pipeline_state(enc, pso);
+}
+
+static inline void
+kk_enc_set_depth_stencil_state(struct kk_cmd_buffer *cmd,
+                               mtl_render_encoder *enc,
+                               mtl_depth_stencil_state *ds)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled()) {
+      if (c->ds_valid && c->ds == ds)
+         return;
+      mtl_set_depth_stencil_state(enc, ds);
+      c->ds_valid = true;
+      c->ds = ds;
+      return;
+   }
+   c->ds_valid = false;
+   mtl_set_depth_stencil_state(enc, ds);
+}
+
+static inline void
+kk_enc_set_cull_mode(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
+                     enum mtl_cull_mode mode)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled()) {
+      if (c->cull_valid && c->cull == mode)
+         return;
+      mtl_set_cull_mode(enc, mode);
+      c->cull_valid = true;
+      c->cull = mode;
+      return;
+   }
+   c->cull_valid = false;
+   mtl_set_cull_mode(enc, mode);
+}
+
+static inline void
+kk_enc_set_front_face_winding(struct kk_cmd_buffer *cmd,
+                              mtl_render_encoder *enc,
+                              enum mtl_winding winding)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled()) {
+      if (c->winding_valid && c->winding == winding)
+         return;
+      mtl_set_front_face_winding(enc, winding);
+      c->winding_valid = true;
+      c->winding = winding;
+      return;
+   }
+   c->winding_valid = false;
+   mtl_set_front_face_winding(enc, winding);
+}
+
+static inline void
+kk_enc_set_triangle_fill_mode(struct kk_cmd_buffer *cmd,
+                              mtl_render_encoder *enc,
+                              enum mtl_triangle_fill_mode mode)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled()) {
+      if (c->fill_valid && c->fill == mode)
+         return;
+      mtl_set_triangle_fill_mode(enc, mode);
+      c->fill_valid = true;
+      c->fill = mode;
+      return;
+   }
+   c->fill_valid = false;
+   mtl_set_triangle_fill_mode(enc, mode);
+}
+
+static inline void
+kk_enc_set_depth_bias(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
+                      float bias_const, float bias_slope, float bias_clamp)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled()) {
+      if (c->bias_valid &&
+          memcmp(&c->bias_const, &bias_const, sizeof(bias_const)) == 0 &&
+          memcmp(&c->bias_slope, &bias_slope, sizeof(bias_slope)) == 0 &&
+          memcmp(&c->bias_clamp, &bias_clamp, sizeof(bias_clamp)) == 0)
+         return;
+      mtl_set_depth_bias(enc, bias_const, bias_slope, bias_clamp);
+      c->bias_valid = true;
+      c->bias_const = bias_const;
+      c->bias_slope = bias_slope;
+      c->bias_clamp = bias_clamp;
+      return;
+   }
+   c->bias_valid = false;
+   mtl_set_depth_bias(enc, bias_const, bias_slope, bias_clamp);
+}
+
+static inline void
+kk_enc_set_depth_clip_mode(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
+                           enum mtl_depth_clip_mode mode)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled()) {
+      if (c->clip_valid && c->clip == mode)
+         return;
+      mtl_set_depth_clip_mode(enc, mode);
+      c->clip_valid = true;
+      c->clip = mode;
+      return;
+   }
+   c->clip_valid = false;
+   mtl_set_depth_clip_mode(enc, mode);
+}
+
+static inline void
+kk_enc_set_depth_test_bounds(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc,
+                             float bounds_min, float bounds_max)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled()) {
+      if (c->bounds_valid &&
+          memcmp(&c->bounds_min, &bounds_min, sizeof(bounds_min)) == 0 &&
+          memcmp(&c->bounds_max, &bounds_max, sizeof(bounds_max)) == 0)
+         return;
+      mtl_set_depth_test_bounds(enc, bounds_min, bounds_max);
+      c->bounds_valid = true;
+      c->bounds_min = bounds_min;
+      c->bounds_max = bounds_max;
+      return;
+   }
+   c->bounds_valid = false;
+   mtl_set_depth_test_bounds(enc, bounds_min, bounds_max);
+}
+
+static inline void
+kk_enc_set_stencil_references(struct kk_cmd_buffer *cmd,
+                              mtl_render_encoder *enc, uint32_t front,
+                              uint32_t back)
+{
+   struct kk_render_enc_cache *c = &cmd->enc_cache;
+   if (kk_state_dedup_enabled()) {
+      if (c->stencil_ref_valid && c->stencil_front == front &&
+          c->stencil_back == back)
+         return;
+      mtl_set_stencil_references(enc, front, back);
+      c->stencil_ref_valid = true;
+      c->stencil_front = front;
+      c->stencil_back = back;
+      return;
+   }
+   c->stencil_ref_valid = false;
+   mtl_set_stencil_references(enc, front, back);
+}
+
 static void
 kk_flush_vp_state(struct kk_cmd_buffer *cmd)
 {
@@ -796,7 +999,7 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
    }
 
    mtl_render_encoder *encoder = cs_get_render(cmd);
-   mtl_set_scissor_rects(encoder, rects, count);
+   kk_enc_set_scissor_rects(cmd, encoder, rects, count);
 
    count = MAX2(dyn->vp.viewport_count, 1);
 
@@ -825,7 +1028,7 @@ kk_flush_vp_state(struct kk_cmd_buffer *cmd)
       }
    }
 
-   mtl_set_viewports(encoder, viewports, count);
+   kk_enc_set_viewports(cmd, encoder, viewports, count);
 }
 
 static inline uint32_t
@@ -880,10 +1083,10 @@ is_primitive_culled(VkPrimitiveTopology topology)
 }
 
 static void
-set_empty_scissor(mtl_render_encoder *enc)
+set_empty_scissor(struct kk_cmd_buffer *cmd, mtl_render_encoder *enc)
 {
    struct mtl_scissor_rect rect = {.x = 0u, .y = 0u, .width = 0u, .height = 0u};
-   mtl_set_scissor_rects(enc, &rect, 1);
+   kk_enc_set_scissor_rects(cmd, enc, &rect, 1u);
 }
 
 #define IS_DIRTY(bit) BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_##bit)
@@ -1021,21 +1224,26 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
         IS_DIRTY(DS_DEPTH_COMPARE_OP) | IS_DIRTY(DS_STENCIL_TEST_ENABLE) |
         IS_DIRTY(DS_STENCIL_OP) | IS_DIRTY(DS_STENCIL_COMPARE_MASK) |
         IS_DIRTY(DS_STENCIL_WRITE_MASK))) {
-      kk_cmd_release_dynamic_ds_state(cmd);
-
       bool has_depth = dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT;
       bool has_stencil =
          dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT;
-      gfx->depth_stencil_state = kk_compile_depth_stencil_state(
+      mtl_depth_stencil_state *next_ds = kk_compile_depth_stencil_state(
          device, &dyn->ds, has_depth, has_stencil);
-      mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+      if (next_ds != gfx->depth_stencil_state) {
+         /* Compile before releasing old DS to prevent allocator reuse aliasing. */
+         kk_cmd_release_dynamic_ds_state(cmd);
+         gfx->depth_stencil_state = next_ds;
+      } else if (next_ds) {
+         mtl_release(next_ds);
+      }
+      kk_enc_set_depth_stencil_state(cmd, enc, gfx->depth_stencil_state);
    }
 
    if (IS_SHADER_DIRTY(VERTEX)) {
       struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
-      mtl_render_set_pipeline_state(enc, vs->pipeline.gfx.render);
+      kk_enc_set_pipeline_state(cmd, enc, vs->pipeline.gfx.render);
       if (gfx->depth_stencil_state)
-         mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+         kk_enc_set_depth_stencil_state(cmd, enc, gfx->depth_stencil_state);
    }
 
    /* Merge tess info before GS construction since that depends on
@@ -1309,7 +1517,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
 
    if (IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE)) {
       if (dyn->rs.rasterizer_discard_enable) {
-         set_empty_scissor(enc);
+         set_empty_scissor(cmd, enc);
       } else {
          /* Enforce setting the correct scissors */
          BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
@@ -1330,10 +1538,10 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       gfx->is_cull_front_and_back =
          dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK && culled;
       if (gfx->is_cull_front_and_back) {
-         set_empty_scissor(enc);
+         set_empty_scissor(cmd, enc);
       } else {
-         mtl_set_cull_mode(enc,
-                           vk_front_face_to_mtl_cull_mode(dyn->rs.cull_mode));
+         kk_enc_set_cull_mode(
+            cmd, enc, vk_front_face_to_mtl_cull_mode(dyn->rs.cull_mode));
          /* Enforce setting the correct scissors */
          BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT);
       }
@@ -1360,27 +1568,28 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
          front_face_ccw ^=
             dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
       }
-      mtl_set_front_face_winding(enc, front_face_ccw
-                                         ? MTL_WINDING_COUNTER_CLOCKWISE
-                                         : MTL_WINDING_CLOCKWISE);
+      kk_enc_set_front_face_winding(cmd, enc,
+                                    front_face_ccw
+                                       ? MTL_WINDING_COUNTER_CLOCKWISE
+                                       : MTL_WINDING_CLOCKWISE);
    }
 
    /* Metal draws triangle edges natively. VK_POLYGON_MODE_POINT is a
     * geometry shader built into the pipeline, which rasterizes points. */
    if (IS_DIRTY(RS_POLYGON_MODE)) {
-      mtl_set_triangle_fill_mode(enc,
-                                 dyn->rs.polygon_mode == VK_POLYGON_MODE_LINE
-                                    ? MTL_TRIANGLE_FILL_MODE_LINES
-                                    : MTL_TRIANGLE_FILL_MODE_FILL);
+      kk_enc_set_triangle_fill_mode(cmd, enc,
+                                    dyn->rs.polygon_mode == VK_POLYGON_MODE_LINE
+                                       ? MTL_TRIANGLE_FILL_MODE_LINES
+                                       : MTL_TRIANGLE_FILL_MODE_FILL);
    }
 
    if (IS_DIRTY(RS_DEPTH_BIAS_FACTORS) || IS_DIRTY(RS_DEPTH_BIAS_ENABLE)) {
       if (dyn->rs.depth_bias.enable)
-         mtl_set_depth_bias(enc, dyn->rs.depth_bias.constant_factor,
-                            dyn->rs.depth_bias.slope_factor,
-                            dyn->rs.depth_bias.clamp);
+         kk_enc_set_depth_bias(cmd, enc, dyn->rs.depth_bias.constant_factor,
+                               dyn->rs.depth_bias.slope_factor,
+                               dyn->rs.depth_bias.clamp);
       else
-         mtl_set_depth_bias(enc, 0.0f, 0.0f, 0.0f);
+         kk_enc_set_depth_bias(cmd, enc, 0.0f, 0.0f, 0.0f);
    }
 
    if (IS_DIRTY(RS_DEPTH_CLAMP_ENABLE) || IS_DIRTY(RS_DEPTH_CLIP_ENABLE) ||
@@ -1402,7 +1611,7 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
 
       enum mtl_depth_clip_mode mode =
          clip ? MTL_DEPTH_CLIP_MODE_CLIP : MTL_DEPTH_CLIP_MODE_CLAMP;
-      mtl_set_depth_clip_mode(enc, mode);
+      kk_enc_set_depth_clip_mode(cmd, enc, mode);
 
       desc->root.draw.emulate_depth_clamp = clamp && clip;
       desc->root.draw.emulate_viewport_z = !clamp && !clip;
@@ -1437,12 +1646,12 @@ kk_flush_dynamic_state(struct kk_cmd_buffer *cmd)
       bool bounds_enable = dyn->ds.depth.bounds_test.enable;
       float bounds_min = bounds_enable ? dyn->ds.depth.bounds_test.min : 0.0f;
       float bounds_max = bounds_enable ? dyn->ds.depth.bounds_test.max : 1.0f;
-      mtl_set_depth_test_bounds(enc, bounds_min, bounds_max);
+      kk_enc_set_depth_test_bounds(cmd, enc, bounds_min, bounds_max);
    }
 
    if (IS_DIRTY(DS_STENCIL_REFERENCE))
-      mtl_set_stencil_references(
-         enc, cmd->vk.dynamic_graphics_state.ds.stencil.front.reference,
+      kk_enc_set_stencil_references(
+         cmd, enc, cmd->vk.dynamic_graphics_state.ds.stencil.front.reference,
          cmd->vk.dynamic_graphics_state.ds.stencil.back.reference);
 
    if (IS_DIRTY(CB_BLEND_CONSTANTS)) {
