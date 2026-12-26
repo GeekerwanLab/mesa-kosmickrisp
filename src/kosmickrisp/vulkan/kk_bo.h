@@ -23,6 +23,8 @@ struct kk_bo {
    uint64_t size_B;
    uint64_t gpu; // GPU address
    void *cpu;    // CPU address
+   struct kk_bo_slab *slab;
+   uint32_t slab_slot;
    bool is_lazy;
 };
 
@@ -37,6 +39,10 @@ struct kk_ptr {
 
 VkResult kk_alloc_bo(struct kk_device *dev, struct vk_object_base *log_obj,
                      uint64_t size_B, uint64_t align_B, struct kk_bo **bo_out);
+
+VkResult kk_alloc_small_bo(struct kk_device *dev,
+                           struct vk_object_base *log_obj, uint64_t size_B,
+                           uint64_t align_B, struct kk_bo **bo_out);
 
 void kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo);
 

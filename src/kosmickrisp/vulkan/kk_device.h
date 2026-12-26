@@ -57,6 +57,35 @@ struct kk_ds_state_cache {
    struct hash_table *ht;
 };
 
+#define KK_BO_SLAB_SIZE_CMD   (4u * 1024u * 1024u)
+#define KK_BO_SLAB_SLOT_CMD   (128u * 1024u)
+#define KK_BO_SLAB_CMD_SLOTS  32u
+#define KK_BO_SLAB_SIZE_TINY  (64u * 1024u)
+#define KK_BO_SLAB_SLOT_TINY  256u
+#define KK_BO_SLAB_TINY_SLOTS 256u
+#define KK_BO_SLAB_MAX_IDLE   2u
+
+struct kk_bo_slab {
+   struct list_head link;
+   mtl_heap *heap;
+   mtl_buffer *shared_buf; /* Non-NULL for tiny slabs; NULL for cmd slabs */
+   uint64_t gpu_base;
+   void *cpu_base;
+   uint32_t slot_size;
+   uint32_t slot_count;
+   uint32_t live_count;
+   uint64_t free_bits[4];
+};
+
+struct kk_bo_suballoc_pool {
+   simple_mtx_t lock;
+   struct list_head cmd_slabs;
+   struct list_head tiny_slabs;
+   uint32_t idle_cmd_slabs;
+   uint32_t idle_tiny_slabs;
+   bool initialized;
+};
+
 struct mtl_sampler_packed {
    enum mtl_sampler_address_mode mode_u;
    enum mtl_sampler_address_mode mode_v;
@@ -117,6 +146,7 @@ struct kk_device {
    /* Track all heaps the user allocated so we can set them all as resident when
     * recording as required by Metal. */
    struct kk_residency_set residency_set;
+   struct kk_bo_suballoc_pool bo_pool;
 
    struct kk_precompiled_cache precompiled_cache;
 
@@ -162,6 +192,8 @@ void kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
 void kk_device_make_resources_resident(struct kk_device *dev);
 void kk_ds_state_cache_init(struct kk_device *dev);
 void kk_ds_state_cache_finish(struct kk_device *dev);
+void kk_bo_pool_init(struct kk_device *dev);
+void kk_bo_pool_finish(struct kk_device *dev);
 
 /* Required to create a sampler */
 mtl_sampler *kk_sampler_create(struct kk_device *dev,

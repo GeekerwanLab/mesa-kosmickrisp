@@ -26,7 +26,7 @@ kk_cmd_bo_create(struct kk_cmd_pool *pool, struct kk_cmd_bo **bo_out)
       return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    const VkResult result =
-      kk_alloc_bo(dev, &pool->vk.base, KK_CMD_BO_SIZE, 0, &bo->bo);
+      kk_alloc_small_bo(dev, &pool->vk.base, KK_CMD_BO_SIZE, 0, &bo->bo);
    if (result != VK_SUCCESS) {
       vk_free(&pool->vk.alloc, bo);
       return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -76,7 +76,7 @@ kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos)
 {
    list_for_each_entry_safe(struct kk_cmd_bo, bo, bos, link) {
       list_del(&bo->link);
-      if (pool->num_free_bos > KK_CMD_POOL_BO_MAX) {
+      if (pool->num_free_bos >= KK_CMD_POOL_BO_MAX) {
          kk_cmd_bo_destroy(pool, bo);
       } else {
          list_addtail(&bo->link, &pool->free_bos);

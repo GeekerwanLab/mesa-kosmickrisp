@@ -29,9 +29,8 @@ kk_CreateEvent(VkDevice device, const VkEventCreateInfo *pCreateInfo,
    if (!event)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   /* TODO_KOSMICKRISP Bring back the heap. */
-   result = kk_alloc_bo(dev, &dev->vk.base, KK_EVENT_MEM_SIZE,
-                        KK_EVENT_MEM_SIZE, &event->bo);
+   result = kk_alloc_small_bo(dev, &dev->vk.base, KK_EVENT_MEM_SIZE,
+                              KK_EVENT_MEM_SIZE, &event->bo);
    if (result != VK_SUCCESS) {
       vk_object_free(&dev->vk, pAllocator, event);
       return result;
