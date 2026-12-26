@@ -834,6 +834,9 @@ vk_pipeline_precomp_shader_deserialize_cb(struct vk_pipeline_cache *cache,
                                                  key_data, key_size, blob);
 }
 
+static uint64_t vk_precomp_freed_bytes;
+static uint32_t vk_precomp_freed_count;
+
 static void
 vk_pipeline_precomp_shader_destroy(struct vk_device *device,
                                    struct vk_pipeline_cache_object *obj)
@@ -841,9 +844,19 @@ vk_pipeline_precomp_shader_destroy(struct vk_device *device,
    struct vk_pipeline_precomp_shader *shader =
       vk_pipeline_precomp_shader_from_cache_obj(obj);
 
+   uint64_t sz = shader->nir_blob.size;
    blob_finish(&shader->nir_blob);
    vk_pipeline_cache_object_finish(&shader->cache_obj);
    vk_free(&device->alloc, shader);
+
+   if (sz) {
+      uint64_t total = p_atomic_add_return(&vk_precomp_freed_bytes, sz);
+      uint32_t n = p_atomic_inc_return(&vk_precomp_freed_count);
+      if ((n % 512u) == 0u) {
+         fprintf(stderr, "[kk-mem] freed precomp NIR: total=%.1f MB (n=%u)\n",
+                 total / (1024.0 * 1024.0), n);
+      }
+   }
 }
 
 static nir_shader *
@@ -921,6 +934,7 @@ vk_pipeline_precompile_shader(struct vk_device *device,
                                          &pipeline_precomp_shader_cache_ops,
                                          NULL /* cache_hit */);
       if (cache_obj != NULL) {
+         vk_pipeline_cache_drop_object(cache, cache_obj);
          stage->precomp = vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
          return VK_SUCCESS;
       }
@@ -977,6 +991,7 @@ vk_pipeline_precompile_shader(struct vk_device *device,
    if (cache != NULL) {
       struct vk_pipeline_cache_object *cache_obj = &stage->precomp->cache_obj;
       cache_obj = vk_pipeline_cache_add_object(cache, cache_obj);
+      vk_pipeline_cache_drop_object(cache, cache_obj);
       stage->precomp = vk_pipeline_precomp_shader_from_cache_obj(cache_obj);
    }
 

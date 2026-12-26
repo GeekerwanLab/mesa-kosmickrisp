@@ -265,6 +265,13 @@ struct vk_pipeline_cache_object * MUST_CHECK
 vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
                              struct vk_pipeline_cache_object *object);
 
+bool
+vk_pipeline_cache_disk_io(const void *stream);
+
+void
+vk_pipeline_cache_drop_object(struct vk_pipeline_cache *cache,
+                              struct vk_pipeline_cache_object *object);
+
 /** Creates and inserts an object into the pipeline cache
  *
  * This function takes serialized data and emplaces the deserialized object

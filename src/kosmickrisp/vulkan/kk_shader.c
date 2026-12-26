@@ -39,6 +39,7 @@
 #include "vk_graphics_state.h"
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_pipeline.h"
+#include "vk_pipeline_cache.h"
 
 static nir_shader_compiler_options kk_gs_nir_options;
 
@@ -887,6 +888,91 @@ kk_lower_nir(struct kk_device *dev, nir_shader *nir, bool emulated_stage,
 
 static const struct vk_shader_ops kk_shader_ops;
 
+static once_flag kk_msl_free_once = ONCE_FLAG_INIT;
+static simple_mtx_t kk_msl_free_lock;
+static uint64_t kk_msl_freed_bytes;
+static uint32_t kk_msl_freed_ser, kk_msl_freed_deser;
+static uint32_t kk_live_shaders;
+static uint32_t kk_live_vs, kk_live_fs, kk_live_cs;
+static inline void kk_live_inc(mesa_shader_stage st) {
+   p_atomic_inc(&kk_live_shaders);
+   if (st == MESA_SHADER_VERTEX) p_atomic_inc(&kk_live_vs);
+   else if (st == MESA_SHADER_FRAGMENT) p_atomic_inc(&kk_live_fs);
+   else if (st == MESA_SHADER_COMPUTE) p_atomic_inc(&kk_live_cs);
+}
+static inline void kk_live_dec(mesa_shader_stage st) {
+   p_atomic_dec(&kk_live_shaders);
+   if (st == MESA_SHADER_VERTEX) p_atomic_dec(&kk_live_vs);
+   else if (st == MESA_SHADER_FRAGMENT) p_atomic_dec(&kk_live_fs);
+   else if (st == MESA_SHADER_COMPUTE) p_atomic_dec(&kk_live_cs);
+}
+
+static void
+kk_msl_free_init(void)
+{
+   simple_mtx_init(&kk_msl_free_lock, mtx_plain);
+}
+
+static size_t
+kk_msl_slot_free(struct msl_compile_data *data, bool measure)
+{
+   size_t freed = 0;
+   if (data->entrypoint_name) {
+      if (measure)
+         freed += strlen(data->entrypoint_name) + 1;
+      ralloc_free((void *)data->entrypoint_name);
+      data->entrypoint_name = NULL;
+   }
+   if (data->code) {
+      if (measure)
+         freed += strlen(data->code) + 1;
+      ralloc_free((void *)data->code);
+      data->code = NULL;
+   }
+   return freed;
+}
+
+static void
+kk_shader_free_msl(struct kk_shader *shader, int from_deser)
+{
+   call_once(&kk_msl_free_once, kk_msl_free_init);
+   simple_mtx_lock(&kk_msl_free_lock);
+
+   size_t freed = 0;
+   if (shader->info.stage == MESA_SHADER_VERTEX) {
+      u_foreach_bit(i, shader->info.vs.additional_stages_bits) {
+         freed += kk_msl_slot_free(&shader->msl_data[i], from_deser >= 0);
+      }
+   }
+   struct msl_compile_data *gs_data[] = {&shader->gs_main, &shader->gs_count,
+                                         &shader->gs_pre};
+   for (unsigned i = 0; i < ARRAY_SIZE(gs_data); ++i) {
+      freed += kk_msl_slot_free(gs_data[i], from_deser >= 0);
+   }
+   freed += kk_msl_slot_free(&shader->msl_data[shader->info.stage], from_deser >= 0);
+
+   simple_mtx_unlock(&kk_msl_free_lock);
+
+   if (freed && from_deser >= 0) {
+      uint64_t total = p_atomic_add_return(&kk_msl_freed_bytes, freed);
+      if (from_deser)
+         p_atomic_inc(&kk_msl_freed_deser);
+      else
+         p_atomic_inc(&kk_msl_freed_ser);
+      uint32_t ser = p_atomic_read(&kk_msl_freed_ser);
+      uint32_t deser = p_atomic_read(&kk_msl_freed_deser);
+      if (((ser + deser) % 512u) == 0u) {
+         fprintf(stderr,
+                 "[kk-mem] freed MSL text: total=%.1f MB (ser=%u deser=%u live=%u vs=%u fs=%u cs=%u)\n",
+                 total / (1024.0 * 1024.0), ser, deser,
+                 p_atomic_read(&kk_live_shaders),
+                 p_atomic_read(&kk_live_vs),
+                 p_atomic_read(&kk_live_fs),
+                 p_atomic_read(&kk_live_cs));
+      }
+   }
+}
+
 static void
 kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
                   const VkAllocationCallbacks *pAllocator)
@@ -920,26 +1006,12 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
       if (pipe->gfx.gs_pre)
          mtl_release(pipe->gfx.gs_pre);
       pipe->gfx.gs = pipe->gfx.gs_count = pipe->gfx.gs_pre = NULL;
-
-      /* Serialization data. */
-      u_foreach_bit(i, shader->info.vs.additional_stages_bits) {
-         struct msl_compile_data *data = &shader->msl_data[i];
-         ralloc_free((void *)data->entrypoint_name);
-         ralloc_free((void *)data->code);
-      }
    }
 
-   struct msl_compile_data *gs_data[] = {&shader->gs_main, &shader->gs_count,
-                                         &shader->gs_pre};
-   for (unsigned i = 0; i < ARRAY_SIZE(gs_data); ++i) {
-      ralloc_free((void *)gs_data[i]->entrypoint_name);
-      ralloc_free((void *)gs_data[i]->code);
-   }
+   /* Serialization data (may already have been released after compile/serialize). */
+   kk_shader_free_msl(shader, -1);
 
-   struct msl_compile_data *data = &shader->msl_data[shader->info.stage];
-   ralloc_free((void *)data->entrypoint_name);
-   ralloc_free((void *)data->code);
-
+   kk_live_dec(shader->vk.stage);
    vk_shader_free(&dev->vk, pAllocator, &shader->vk);
 }
 
@@ -1226,6 +1298,7 @@ kk_compile_shader(struct kk_device *dev, nir_shader *nir,
       ralloc_free(nir);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
+   kk_live_inc(stage);
 
    gather_shader_info(shader, nir, state);
 
@@ -2407,6 +2480,25 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
 {
    struct kk_shader *shader = container_of(vk_shader, struct kk_shader, vk);
 
+   call_once(&kk_msl_free_once, kk_msl_free_init);
+   simple_mtx_lock(&kk_msl_free_lock);
+
+   if (shader->msl_data[shader->info.stage].code == NULL ||
+       shader->msl_data[shader->info.stage].entrypoint_name == NULL) {
+      simple_mtx_unlock(&kk_msl_free_lock);
+      return false;
+   }
+
+   if (shader->info.stage == MESA_SHADER_VERTEX) {
+      u_foreach_bit(stage, shader->info.vs.additional_stages_bits) {
+         if (shader->msl_data[stage].code == NULL ||
+             shader->msl_data[stage].entrypoint_name == NULL) {
+            simple_mtx_unlock(&kk_msl_free_lock);
+            return false;
+         }
+      }
+   }
+
    blob_write_bytes(blob, &shader->info, sizeof(shader->info));
    kk_msl_serialize(shader, shader->info.stage, blob);
    if (shader->info.stage == MESA_SHADER_VERTEX) {
@@ -2420,6 +2512,13 @@ kk_shader_serialize(struct vk_device *vk_dev, const struct vk_shader *vk_shader,
       if (shader->gs_count.code)
          kk_msl_data_serialize(&shader->gs_count, blob);
       kk_msl_data_serialize(&shader->gs_pre, blob);
+   }
+
+   simple_mtx_unlock(&kk_msl_free_lock);
+
+   if (!blob->out_of_memory && vk_pipeline_cache_disk_io(blob)) {
+      /* Disk cache now owns the serialized MSL; drop the uncompressed copy. */
+      kk_shader_free_msl(shader, 0);
    }
 
    return !blob->out_of_memory;
@@ -2472,12 +2571,12 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       &dev->vk, &kk_shader_ops, info.stage, pAllocator, sizeof(*shader));
    if (shader == NULL)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   kk_live_inc(info.stage);
+   shader->info = info;
 
    VkResult result = kk_msl_deserialize(blob, info.stage, shader);
    if (result != VK_SUCCESS)
       goto fail;
-
-   shader->info = info;
 
    if (shader->info.stage == MESA_SHADER_VERTEX) {
       u_foreach_bit(stage, shader->info.vs.additional_stages_bits) {
@@ -2510,6 +2609,11 @@ kk_deserialize_shader(struct vk_device *vk_dev, struct blob_reader *blob,
 
    if (result != VK_SUCCESS)
       goto fail;
+
+   /* Deserialized shaders already live in the disk/pipeline cache, and Metal
+    * has finished compiling them. Free the uncompressed MSL text immediately. */
+   if (vk_pipeline_cache_disk_io(blob))
+      kk_shader_free_msl(shader, 1);
 
    *shader_out = &shader->vk;
 

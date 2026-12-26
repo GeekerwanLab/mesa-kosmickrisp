@@ -36,6 +36,9 @@
 #include "util/disk_cache.h"
 #include "util/hash_table.h"
 #include "util/set.h"
+#include "c11/threads.h"
+#include "util/disk_cache_os.h"
+#include <stdlib.h>
 
 #define vk_pipeline_cache_log(cache, ...)                                      \
    if (cache->base.client_visible)                                             \
@@ -49,6 +52,44 @@ get_disk_cache(const struct vk_pipeline_cache *cache)
 
    return cache->base.device->physical->disk_cache;
 }
+
+/* Only a real disk-cache transaction may discard the reusable MSL.
+ * Size queries, pipeline binaries and debug round trips use the same
+ * serializer. Scope the opt-in to this thread and the exact stream. */
+static _Thread_local const void *disk_io_stream;
+static once_flag disk_config_once = ONCE_FLAG_INIT;
+static uint32_t sentinel_bytes = 131072;
+
+static void
+init_disk_config(void)
+{
+   const char *env = getenv("MADEIRA_KK_PC_SENTINEL_BYTES");
+   if (env && *env) {
+      char *end;
+      unsigned long value = strtoul(env, &end, 0);
+      if (end != env && !*end && value <= 4UL * 1024UL * 1024UL)
+         sentinel_bytes = (uint32_t)value;
+   }
+}
+
+static bool
+use_disk_cache(const struct vk_pipeline_cache *cache)
+{
+   call_once(&disk_config_once, init_disk_config);
+   struct disk_cache *disk = get_disk_cache(cache);
+   return sentinel_bytes && !cache->skip_disk_cache && disk &&
+          !disk->path_init_failed && disk->path;
+}
+
+bool
+vk_pipeline_cache_disk_io(const void *stream)
+{
+   return stream && stream == disk_io_stream;
+}
+
+static const uint8_t sentinel_key[16] = {
+   'K','K','D','C','A','R','C','H','V','1', 0, 0, 0, 0, 0, 1
+};
 
 static bool
 vk_raw_data_cache_object_serialize(struct vk_pipeline_cache_object *object,
@@ -272,8 +313,11 @@ vk_pipeline_cache_object_deserialize(struct vk_pipeline_cache *cache,
    struct blob_reader reader;
    blob_reader_init(&reader, data, data_size);
 
+   const void *saved = disk_io_stream;
+   disk_io_stream = use_disk_cache(cache) ? &reader : NULL;
    struct vk_pipeline_cache_object *object =
       ops->deserialize(cache, key_data, key_size, &reader);
+   disk_io_stream = saved;
 
    if (object == NULL)
       return NULL;
@@ -444,7 +488,11 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
          struct blob blob;
          blob_init(&blob);
 
-         if (object->ops->serialize(object, &blob) && !blob.out_of_memory) {
+         const void *saved = disk_io_stream;
+         disk_io_stream = use_disk_cache(cache) ? &blob : NULL;
+         bool serialized = object->ops->serialize(object, &blob);
+         disk_io_stream = saved;
+         if (serialized && !blob.out_of_memory) {
             cache_key cache_key;
             disk_cache_compute_key(disk_cache, object->key_data,
                                    object->key_size, cache_key);
@@ -457,6 +505,24 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
    }
 
    return inserted;
+}
+
+void
+vk_pipeline_cache_drop_object(struct vk_pipeline_cache *cache,
+                              struct vk_pipeline_cache_object *object)
+{
+   /* When the disk cache holds the serialized copy, evict large transient
+    * objects (such as precompiled NIR blobs) from the strong in-memory cache.
+    * The caller keeps its own reference until compilation finishes. */
+   if (cache == NULL || cache->weak_ref || !use_disk_cache(cache) ||
+       object == NULL)
+      return;
+
+   uint32_t hash = object_key_hash(object);
+   vk_pipeline_cache_lock(cache);
+   if (cache->object_cache)
+      vk_pipeline_cache_remove_object(cache, hash, object);
+   vk_pipeline_cache_unlock(cache);
 }
 
 struct vk_pipeline_cache_object *
@@ -539,6 +605,7 @@ vk_pipeline_cache_add_nir(struct vk_pipeline_cache *cache,
 
    struct vk_pipeline_cache_object *cached =
       vk_pipeline_cache_add_object(cache, &data_obj->base);
+   vk_pipeline_cache_drop_object(cache, cached);
    vk_pipeline_cache_object_unref(cache->base.device, cached);
 }
 
@@ -570,7 +637,11 @@ find_ops_for_type(const struct vk_physical_device *pdevice,
    if (import_ops == NULL || type < 0)
       return NULL;
 
-   return import_ops[type];
+   for (int32_t i = 0; import_ops[i]; i++) {
+      if (i == type)
+         return import_ops[i];
+   }
+   return NULL;
 }
 
 static void
@@ -601,6 +672,11 @@ vk_pipeline_cache_load(struct vk_pipeline_cache *cache,
 
       const struct vk_pipeline_cache_object_ops *ops =
          find_ops_for_type(cache->base.device->physical, type);
+      /* Mesa also uses type -1 to defer decoding ordinary raw objects. */
+      if ((type == -1 && key_size == sizeof(sentinel_key) &&
+           !memcmp(key_data, sentinel_key, sizeof(sentinel_key))) ||
+          (ops == NULL && type != -1))
+         continue;
 
       struct vk_pipeline_cache_object *object =
          vk_pipeline_cache_create_and_insert_object(cache, key_data, key_size,
