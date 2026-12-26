@@ -6,11 +6,40 @@
 
 #include "mtl_encoder.h"
 
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include <Metal/MTL4CommandBuffer.h>
 #include <Metal/MTL4ComputeCommandEncoder.h>
 #include <Metal/MTL4Counters.h>
 #include <Metal/MTL4RenderCommandEncoder.h>
 #include <Metal/MTLRenderPass.h>
+
+static pthread_once_t g_light_barriers_once = PTHREAD_ONCE_INIT;
+static int g_light_barriers_enabled = 1;
+
+static void
+kk_light_barriers_init(void)
+{
+   const char *env = getenv("MADEIRA_KK_LIGHT_BARRIERS");
+   g_light_barriers_enabled = (env && strcmp(env, "0") == 0) ? 0 : 1;
+}
+
+bool
+mtl_light_barriers_enabled(void)
+{
+   pthread_once(&g_light_barriers_once, kk_light_barriers_init);
+   return g_light_barriers_enabled != 0;
+}
+
+static inline MTL4VisibilityOptions
+kk_barrier_visibility(bool alias_visibility)
+{
+   if (alias_visibility || !mtl_light_barriers_enabled())
+      return MTL4VisibilityOptionResourceAlias;
+   return MTL4VisibilityOptionDevice;
+}
 
 /* Common encoder utils */
 void
@@ -23,15 +52,33 @@ mtl_end_encoding(void *encoder)
 }
 
 void
-mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
-                         enum mtl_stages before_queue_stages)
+mtl_barrier_after_stages_opts(void *encoder, enum mtl_stages after_stages,
+                              enum mtl_stages before_queue_stages,
+                              bool alias_visibility)
 {
    @autoreleasepool {
       id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
-      /* TODO_KOSMICKRISP Expose visibility option since resource alias should only be required
-       * if occlusion queries are used */
       [enc barrierAfterStages:(MTLStages)after_stages beforeQueueStages:(MTLStages)before_queue_stages
-           visibilityOptions:MTL4VisibilityOptionResourceAlias];
+           visibilityOptions:kk_barrier_visibility(alias_visibility)];
+   }
+}
+
+void
+mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
+                         enum mtl_stages before_queue_stages)
+{
+   mtl_barrier_after_stages_opts(encoder, after_stages, before_queue_stages, false);
+}
+
+void
+mtl_barrier_after_encoder_stages_opts(void *encoder, enum mtl_stages after_stages,
+                                      enum mtl_stages before_queue_stages,
+                                      bool alias_visibility)
+{
+   @autoreleasepool {
+      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
+      [enc barrierAfterEncoderStages:(MTLStages)after_stages beforeEncoderStages:(MTLStages)before_queue_stages
+           visibilityOptions:kk_barrier_visibility(alias_visibility)];
    }
 }
 
@@ -39,10 +86,20 @@ void
 mtl_barrier_after_encoder_stages(void *encoder, enum mtl_stages after_stages,
                                  enum mtl_stages before_queue_stages)
 {
+   mtl_barrier_after_encoder_stages_opts(encoder, after_stages, before_queue_stages, false);
+}
+
+void
+mtl_barrier_after_queue_stages_opts(void *encoder,
+                                    enum mtl_stages after_queue_stages,
+                                    enum mtl_stages before_stages,
+                                    bool alias_visibility)
+{
    @autoreleasepool {
       id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
-      [enc barrierAfterEncoderStages:(MTLStages)after_stages beforeEncoderStages:(MTLStages)before_queue_stages
-           visibilityOptions:MTL4VisibilityOptionResourceAlias];
+      [enc barrierAfterQueueStages:(MTLStages)after_queue_stages
+                      beforeStages:(MTLStages)before_stages
+                 visibilityOptions:kk_barrier_visibility(alias_visibility)];
    }
 }
 
@@ -51,12 +108,7 @@ mtl_barrier_after_queue_stages(void *encoder,
                                enum mtl_stages after_queue_stages,
                                enum mtl_stages before_stages)
 {
-   @autoreleasepool {
-      id<MTL4CommandEncoder> enc = (id<MTL4CommandEncoder>)encoder;
-      [enc barrierAfterQueueStages:(MTLStages)after_queue_stages
-                      beforeStages:(MTLStages)before_stages
-                 visibilityOptions:MTL4VisibilityOptionResourceAlias];
-   }
+   mtl_barrier_after_queue_stages_opts(encoder, after_queue_stages, before_stages, false);
 }
 
 void

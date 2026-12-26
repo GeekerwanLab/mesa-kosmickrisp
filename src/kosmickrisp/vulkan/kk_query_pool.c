@@ -479,6 +479,7 @@ kk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    cmd->state.gfx.occlusion.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
                                       ? MTL_VISIBILITY_RESULT_MODE_COUNTING
                                       : MTL_VISIBILITY_RESULT_MODE_BOOLEAN;
+   cmd->uses_occlusion = true;
    cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
    uint16_t *remap_index = kk_pool_index_ptr(pool);
    cmd->state.gfx.occlusion.index = remap_index[query];

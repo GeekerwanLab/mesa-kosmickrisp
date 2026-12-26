@@ -189,6 +189,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
 
    memset(&cmd->state, 0, sizeof(cmd->state));
    cmd->uses_heap = false;
+   cmd->uses_occlusion = false;
 }
 
 static void
@@ -355,10 +356,22 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 }
 
 static void
-end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder,
+            bool is_render)
 {
-   /* TODO_KOSMICKRISP This is probably overkill */
-   mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
+   const bool alias = cmd->uses_heap || cmd->uses_occlusion;
+   if (!mtl_light_barriers_enabled()) {
+      mtl_barrier_after_stages_opts(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL, true);
+   } else {
+      const enum mtl_stages after_stages =
+         is_render ? (MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT)
+                   : (MTL_STAGE_DISPATCH | MTL_STAGE_BLIT);
+      const enum mtl_stages before_queue_stages =
+         MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT | MTL_STAGE_DISPATCH |
+         MTL_STAGE_BLIT;
+      mtl_barrier_after_stages_opts(encoder, after_stages, before_queue_stages,
+                                    alias);
+   }
    mtl_end_encoding(encoder);
    mtl_release(encoder);
 
@@ -403,7 +416,7 @@ cs_end(struct kk_cmd_buffer *cmd)
 
    /* Render first as it may open a compute encoder for post render writes. */
    if (cmd->metal.render) {
-      end_encoder(cmd, cmd->metal.render);
+      end_encoder(cmd, cmd->metal.render, true);
       cmd->metal.render = NULL;
 
       /* The stage map is only valid for the current render encoder */
@@ -412,7 +425,7 @@ cs_end(struct kk_cmd_buffer *cmd)
    }
 
    if (cmd->metal.compute) {
-      end_encoder(cmd, cmd->metal.compute);
+      end_encoder(cmd, cmd->metal.compute, false);
       cmd->metal.compute = NULL;
    }
 }
@@ -488,15 +501,97 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
           (dst & VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT);
 }
 
+static enum mtl_stages
+kk_vk_stage_to_mtl_stages(VkPipelineStageFlags2 vk_stages, bool is_render)
+{
+   if (vk_stages == 0)
+      return 0;
+
+   const enum mtl_stages all_render = MTL_STAGE_VERTEX | MTL_STAGE_FRAGMENT;
+   const enum mtl_stages all_compute = MTL_STAGE_DISPATCH | MTL_STAGE_BLIT;
+   const enum mtl_stages full = is_render ? all_render : all_compute;
+
+   if (vk_stages & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+                    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+                    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
+      return full;
+
+   enum mtl_stages out = 0;
+   if (is_render) {
+      if (vk_stages & (VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                       VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                       VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                       VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
+                       VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT))
+         out |= MTL_STAGE_VERTEX;
+      if (vk_stages & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+                       VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT))
+         out |= MTL_STAGE_FRAGMENT;
+   } else {
+      if (vk_stages & (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                       VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT))
+         out |= MTL_STAGE_DISPATCH;
+      if (vk_stages & (VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                       VK_PIPELINE_STAGE_2_COPY_BIT |
+                       VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+                       VK_PIPELINE_STAGE_2_BLIT_BIT |
+                       VK_PIPELINE_STAGE_2_CLEAR_BIT))
+         out |= MTL_STAGE_BLIT | MTL_STAGE_DISPATCH;
+   }
+
+   /* Preserve safety for any unmapped non-host stage flags. */
+   if (out == 0 && (vk_stages & ~VK_PIPELINE_STAGE_2_HOST_BIT))
+      out = full;
+   return out;
+}
+
+static void
+kk_gather_barrier_stages(const VkDependencyInfo *dep,
+                         VkPipelineStageFlags2 *out_src,
+                         VkPipelineStageFlags2 *out_dst)
+{
+   VkPipelineStageFlags2 src = 0, dst = 0;
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
+      src |= dep->pMemoryBarriers[i].srcStageMask;
+      dst |= dep->pMemoryBarriers[i].dstStageMask;
+   }
+   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
+      src |= dep->pBufferMemoryBarriers[i].srcStageMask;
+      dst |= dep->pBufferMemoryBarriers[i].dstStageMask;
+   }
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+      src |= dep->pImageMemoryBarriers[i].srcStageMask;
+      dst |= dep->pImageMemoryBarriers[i].dstStageMask;
+   }
+   *out_src = src;
+   *out_dst = dst;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(kk_cmd_buffer, cmd, commandBuffer);
+   const bool light = mtl_light_barriers_enabled();
+   const bool alias = cmd->uses_heap || cmd->uses_occlusion;
 
-   /* TODO_KOSMICKRISP Lighten barriers according to the actual requested
-    * barrier. To take advantage of this we need to remove the chaining of
-    * encoders. */
    if (cmd->metal.render) {
       /* Multisample attachments require render pass split always. Then based on
        * the barrier and if we are using depth/stencil or not, we may have to
@@ -507,16 +602,37 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          kk_apply_attachment_store_ops(cmd, true);
          cs_end(cmd);
          cs_start_render(cmd);
-      } else
-         mtl_barrier_after_encoder_stages(cmd->metal.render, MTL_STAGE_VERTEX,
-                                          MTL_STAGE_FRAGMENT);
+      } else if (!light) {
+         mtl_barrier_after_encoder_stages_opts(cmd->metal.render,
+                                               MTL_STAGE_VERTEX,
+                                               MTL_STAGE_FRAGMENT, true);
+      } else {
+         VkPipelineStageFlags2 src_vk = 0, dst_vk = 0;
+         kk_gather_barrier_stages(pDependencyInfo, &src_vk, &dst_vk);
+         enum mtl_stages src = kk_vk_stage_to_mtl_stages(src_vk, true);
+         enum mtl_stages dst = kk_vk_stage_to_mtl_stages(dst_vk, true);
+         if (src && dst)
+            mtl_barrier_after_encoder_stages_opts(cmd->metal.render, src, dst,
+                                                  alias);
+      }
    } else if (cmd->metal.compute) {
       /* We chain encoders, so an intra-encoder barrier is enough here:
        * no need to tear down and recreate the encoder.
        */
-      mtl_barrier_after_encoder_stages(cmd->metal.compute,
-                                       MTL_STAGE_DISPATCH | MTL_STAGE_BLIT,
-                                       MTL_STAGE_DISPATCH | MTL_STAGE_BLIT);
+      if (!light) {
+         mtl_barrier_after_encoder_stages_opts(cmd->metal.compute,
+                                               MTL_STAGE_DISPATCH | MTL_STAGE_BLIT,
+                                               MTL_STAGE_DISPATCH | MTL_STAGE_BLIT,
+                                               true);
+      } else {
+         VkPipelineStageFlags2 src_vk = 0, dst_vk = 0;
+         kk_gather_barrier_stages(pDependencyInfo, &src_vk, &dst_vk);
+         enum mtl_stages src = kk_vk_stage_to_mtl_stages(src_vk, false);
+         enum mtl_stages dst = kk_vk_stage_to_mtl_stages(dst_vk, false);
+         if (src && dst)
+            mtl_barrier_after_encoder_stages_opts(cmd->metal.compute, src, dst,
+                                                  alias);
+      }
    }
 }
 

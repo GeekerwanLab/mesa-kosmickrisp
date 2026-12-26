@@ -7,6 +7,12 @@
 #include "mtl_encoder.h"
 
 /* Common encoder utils */
+bool
+mtl_light_barriers_enabled(void)
+{
+   return true;
+}
+
 void
 mtl_end_encoding(void *encoder)
 {
@@ -19,8 +25,22 @@ mtl_barrier_after_stages(void *encoder, enum mtl_stages after_stages,
 }
 
 void
+mtl_barrier_after_stages_opts(void *encoder, enum mtl_stages after_stages,
+                              enum mtl_stages before_queue_stages,
+                              bool alias_visibility)
+{
+}
+
+void
 mtl_barrier_after_encoder_stages(void *encoder, enum mtl_stages after_stages,
                                  enum mtl_stages before_queue_stages)
+{
+}
+
+void
+mtl_barrier_after_encoder_stages_opts(void *encoder, enum mtl_stages after_stages,
+                                      enum mtl_stages before_queue_stages,
+                                      bool alias_visibility)
 {
 }
 
@@ -28,6 +48,14 @@ void
 mtl_barrier_after_queue_stages(void *encoder,
                                enum mtl_stages after_queue_stages,
                                enum mtl_stages before_stages)
+{
+}
+
+void
+mtl_barrier_after_queue_stages_opts(void *encoder,
+                                    enum mtl_stages after_queue_stages,
+                                    enum mtl_stages before_stages,
+                                    bool alias_visibility)
 {
 }
 
