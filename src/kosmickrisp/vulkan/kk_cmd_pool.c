@@ -200,6 +200,13 @@ kk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
 
    if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) {
       kk_cmd_pool_release_mtl_objects(pool);
+   } else {
+      /* Per Vulkan spec all command buffers from this pool have completed GPU
+       * execution, so resetting every pooled allocator is safe. */
+      util_dynarray_foreach(&pool->metal.free_allocators,
+                            mtl_command_allocator *, allocator) {
+         mtl_command_allocator_reset(*allocator);
+      }
    }
 
    return VK_SUCCESS;
@@ -213,6 +220,7 @@ kk_TrimCommandPool(VkDevice device, VkCommandPool commandPool,
 
    vk_command_pool_trim(&pool->vk, flags);
    kk_cmd_pool_destroy_bos(pool);
+   kk_cmd_pool_release_mtl_objects(pool);
 }
 
 void
