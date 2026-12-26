@@ -14,6 +14,27 @@
 #include <Metal/MTLCaptureManager.h>
 #include <Metal/MTLDevice.h>
 
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+static pthread_once_t g_memoryless_once = PTHREAD_ONCE_INIT;
+static int g_memoryless_enabled = 0;
+
+static void
+kk_memoryless_init(void)
+{
+   const char *env = getenv("MADEIRA_KK_MEMORYLESS");
+   g_memoryless_enabled = (env && strcmp(env, "1") == 0) ? 1 : 0;
+}
+
+bool
+mtl_memoryless_enabled(void)
+{
+   pthread_once(&g_memoryless_once, kk_memoryless_init);
+   return g_memoryless_enabled != 0;
+}
+
 /* Device creation */
 mtl_device *
 mtl_device_create()
@@ -354,6 +375,20 @@ mtl_sparse_tile_count(mtl_device *device, struct kk_image_layout *layout,
 }
 
 /* Resource creation */
+mtl_texture *
+mtl_new_memoryless_texture_with_descriptor(mtl_device *device,
+                                           const struct kk_image_layout *layout)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTLTextureDescriptor *descriptor =
+         [mtl_new_texture_descriptor(layout) autorelease];
+      descriptor.storageMode = MTLStorageModeMemoryless;
+      descriptor.usage = MTLTextureUsageRenderTarget;
+      return (mtl_texture *)[dev newTextureWithDescriptor:descriptor];
+   }
+}
+
 mtl_buffer *
 mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void* ptr,
                                   uint64_t size_B)

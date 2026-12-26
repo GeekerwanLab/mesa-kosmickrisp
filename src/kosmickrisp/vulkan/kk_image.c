@@ -624,13 +624,81 @@ kk_image_views_keep_layout(const VkImageCreateInfo *pCreateInfo)
    return true;
 }
 
+static bool
+kk_image_can_be_memoryless(const VkImageCreateInfo *pCreateInfo)
+{
+   if (!mtl_memoryless_enabled())
+      return false;
+
+   if (pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL ||
+       pCreateInfo->imageType != VK_IMAGE_TYPE_2D)
+      return false;
+
+   const VkImageUsageFlags usage = pCreateInfo->usage;
+   if (!(usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
+      return false;
+
+   if (!(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
+      return false;
+
+   const VkImageUsageFlags forbidden_usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
+      VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+   if (usage & forbidden_usage)
+      return false;
+
+   const VkImageCreateFlags forbidden_flags =
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT |
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+   if (pCreateInfo->flags & forbidden_flags)
+      return false;
+
+   if (pCreateInfo->arrayLayers != 1u || pCreateInfo->mipLevels != 1u)
+      return false;
+
+   if (vk_find_struct_const(pCreateInfo->pNext,
+                            EXTERNAL_MEMORY_IMAGE_CREATE_INFO) != NULL)
+      return false;
+
+   const enum pipe_format pformat =
+      vk_format_to_pipe_format(pCreateInfo->format);
+   /* kk_attachment_do_renderpass_resolve forces meta resolve (sampling the
+    * source texture) for MSAA depth/stencil, so only allow MSAA color and
+    * single-sample depth/stencil in v1. */
+   if (((usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+        util_format_is_depth_or_stencil(pformat)) &&
+       pCreateInfo->samples > VK_SAMPLE_COUNT_1_BIT)
+      return false;
+
+   /* Metal forbids MTLTextureUsagePixelFormatView on Memoryless textures. */
+   if (pformat == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
+      return false;
+
+   if ((pCreateInfo->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+       !kk_image_views_keep_layout(pCreateInfo))
+      return false;
+
+   return true;
+}
+
 static VkResult
 kk_image_init(struct kk_device *dev, struct kk_image *image,
               const VkImageCreateInfo *pCreateInfo)
 {
+   /* Check eligibility against raw pCreateInfo->usage BEFORE MSAA attachments
+    * get VK_IMAGE_USAGE_SAMPLED_BIT appended below. */
+   image->memoryless = kk_image_can_be_memoryless(pCreateInfo);
+
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
 
-   if ((image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+   if (!image->memoryless &&
+       (image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
        image->vk.samples > 1) {
       image->vk.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -665,7 +733,7 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
       kk_image_layout_init(dev, &image->vk, vk_format_to_pipe_format(format),
                            width_scale, height_scale,
                            kk_image_views_keep_layout(pCreateInfo),
-                           &image->planes[plane].layout);
+                           image->memoryless, &image->planes[plane].layout);
    }
 
    return VK_SUCCESS;
@@ -776,6 +844,14 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
       for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
          if (!(pdev->mem_types[i].propertyFlags &
                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            memory_types &= ~BITFIELD_BIT(i);
+      }
+   }
+
+   if (!image->memoryless) {
+      for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
+         if (pdev->mem_types[i].propertyFlags &
+             VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
             memory_types &= ~BITFIELD_BIT(i);
       }
    }
@@ -955,16 +1031,28 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
                                &plane_align_B);
    *offset_B = align64(*offset_B, plane_align_B);
 
-   assert(plane->layout.linear || mem->bo->mtl_handle);
+   if (!plane->layout.memoryless && mem->bo->is_lazy)
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   assert(plane->layout.linear || plane->layout.memoryless ||
+          mem->bo->mtl_handle);
 
    /* Linear textures in Metal need to be allocated through a buffer... */
    plane->mem = mem;
    plane->mem_offset_B = *offset_B;
-   plane->mtl_handle = kk_image_plane_create_texture(plane, &plane->layout, 0u);
+   if (plane->layout.memoryless) {
+      plane->mtl_handle = mtl_new_memoryless_texture_with_descriptor(
+         dev->mtl_handle, &plane->layout);
+      if (!plane->mtl_handle)
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      plane->addr = 0u;
+   } else {
+      plane->mtl_handle =
+         kk_image_plane_create_texture(plane, &plane->layout, 0u);
+      plane->addr = mem->bo->gpu + *offset_B;
+   }
    if (image->vk.base.object_name)
       mtl_resource_set_label(plane->mtl_handle, image->vk.base.object_name);
-
-   plane->addr = mem->bo->gpu + *offset_B;
 
    /* Create auxiliary 2D array texture for 3D images so we can use 2D views of
     * it */

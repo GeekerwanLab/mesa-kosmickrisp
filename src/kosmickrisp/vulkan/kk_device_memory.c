@@ -67,8 +67,13 @@ kk_GetMemoryMetalHandlePropertiesEXT(
    default:
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
-   pMemoryMetalHandleProperties->memoryTypeBits =
-      BITFIELD_MASK(pdev->mem_type_count);
+   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
+   for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
+      if (pdev->mem_types[i].propertyFlags &
+          VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
+         memory_types &= ~BITFIELD_BIT(i);
+   }
+   pMemoryMetalHandleProperties->memoryTypeBits = memory_types;
 
    return VK_SUCCESS;
 }
@@ -90,8 +95,13 @@ kk_GetMemoryHostPointerPropertiesEXT(
    default:
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
    }
-   pMemoryHostPointerProperties->memoryTypeBits =
-      BITFIELD_MASK(pdev->mem_type_count);
+   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
+   for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
+      if (pdev->mem_types[i].propertyFlags &
+          VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
+         memory_types &= ~BITFIELD_BIT(i);
+   }
+   pMemoryHostPointerProperties->memoryTypeBits = memory_types;
 
    return VK_SUCCESS;
 }
@@ -135,6 +145,11 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    bool import_metal = (metal_info && metal_info->handleType) || ofd_heap;
    bool import_host = host_info && host_info->handleType;
+   struct kk_physical_device *pdev = kk_device_physical(dev);
+   bool is_lazy =
+      pAllocateInfo->memoryTypeIndex < pdev->mem_type_count &&
+      (pdev->mem_types[pAllocateInfo->memoryTypeIndex].propertyFlags &
+       VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
 
    if (import_metal || import_host) {
       mem->bo = CALLOC_STRUCT(kk_bo);
@@ -168,6 +183,14 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
       mem->bo->gpu = mtl_buffer_get_gpu_address(mem->bo->map);
       mem->bo->cpu = mtl_get_contents(mem->bo->map);
+   } else if (is_lazy) {
+      mem->bo = CALLOC_STRUCT(kk_bo);
+      if (!mem->bo) {
+         result = vk_errorf(&dev->vk.base, VK_ERROR_OUT_OF_HOST_MEMORY, "%m");
+         goto fail_alloc;
+      }
+      mem->bo->is_lazy = true;
+      mem->bo->size_B = aligned_size;
    } else {
       result =
          kk_alloc_bo(dev, &dev->vk.base, aligned_size, alignment, &mem->bo);
@@ -221,6 +244,11 @@ kk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    if (mem == NULL) {
       *ppData = NULL;
       return VK_SUCCESS;
+   }
+
+   if (mem->bo->is_lazy) {
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                       "Cannot map lazily allocated memory.");
    }
 
    const VkDeviceSize offset = pMemoryMapInfo->offset;

@@ -23,6 +23,7 @@ struct kk_bo {
    uint64_t size_B;
    uint64_t gpu; // GPU address
    void *cpu;    // CPU address
+   bool is_lazy;
 };
 
 struct kk_ptr {

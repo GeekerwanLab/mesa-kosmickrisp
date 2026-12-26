@@ -150,6 +150,23 @@ kk_image_layout_calc_tiled(const struct kk_device *dev,
    mtl_heap_texture_size_and_align_with_descriptor(
       dev->mtl_handle, layout, &layout->size_B, &layout->align_B);
 
+   if (layout->memoryless) {
+      /* Guard against align64 divide-by-zero if Metal reports 0 for transient
+       * texture alignment. */
+      layout->align_B = MAX2(layout->align_B, 16384u);
+      if (layout->size_B == 0u) {
+         const uint64_t bpp = util_format_get_blocksize(layout->format.pipe);
+         layout->size_B =
+            align64((uint64_t)layout->width_px * layout->height_px * bpp *
+                       MAX2(layout->sample_count_sa, 1u),
+                    layout->align_B);
+      }
+      layout->layer_stride_B = layout->size_B;
+      layout->level_offsets_B[0] = 0;
+      layout->level_offsets_B[1] = layout->size_B;
+      return;
+   }
+
    /* Stop here if layer stride is not validated for below calculations */
    if (!kk_image_layout_layer_stride_defined(layout))
       return;
@@ -220,7 +237,7 @@ void
 kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
                      enum pipe_format format, const uint8_t width_scale,
                      const uint8_t height_scale, bool views_keep_layout,
-                     struct kk_image_layout *layout)
+                     bool memoryless, struct kk_image_layout *layout)
 {
    const struct kk_physical_device *pdev = kk_device_physical(dev);
    const struct kk_va_format *supported_format = kk_get_va_format(format);
@@ -240,9 +257,11 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
    if (image->external_handle_types &
        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
       layout->optimized_layout = false;
-   layout->usage = vk_image_usage_flags_to_mtl_texture_usage(
-      image->usage, image->create_flags, views_keep_layout,
-      supported_format->atomic);
+   layout->memoryless = memoryless;
+   layout->usage = memoryless ? MTL_TEXTURE_USAGE_RENDER_TARGET
+                              : vk_image_usage_flags_to_mtl_texture_usage(
+                                   image->usage, image->create_flags,
+                                   views_keep_layout, supported_format->atomic);
    layout->create_flags = image->create_flags;
    layout->format.pipe = format;
    layout->format.mtl = supported_format->mtl_pixel_format;
@@ -257,7 +276,7 @@ kk_image_layout_init(const struct kk_device *dev, const struct vk_image *image,
     * to reinterpret the format with a different format. This seems to be the
     * only format with this issue.
     */
-   if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT) {
+   if (format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT && !memoryless) {
       layout->usage |= MTL_TEXTURE_USAGE_PIXEL_FORMAT_VIEW;
    }
 

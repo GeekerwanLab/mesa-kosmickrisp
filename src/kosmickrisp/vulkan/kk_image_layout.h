@@ -42,6 +42,9 @@ struct kk_image_layout {
    /** Whether to allow Metal to optimize image contents for the GPU */
    uint8_t optimized_layout;
 
+   /** Whether this plane is backed by MTLStorageModeMemoryless */
+   bool memoryless;
+
    enum mtl_texture_usage usage;
 
    VkImageCreateFlags create_flags;
@@ -219,7 +222,7 @@ bool kk_image_layout_can_optimize(const struct kk_physical_device *pdev,
 void kk_image_layout_init(const struct kk_device *dev,
                           const struct vk_image *image, enum pipe_format format,
                           const uint8_t width_scale, const uint8_t height_scale,
-                          bool views_keep_layout,
+                          bool views_keep_layout, bool memoryless,
                           struct kk_image_layout *layout);
 
 #endif /* KK_IMAGE_LAYOUT_H */

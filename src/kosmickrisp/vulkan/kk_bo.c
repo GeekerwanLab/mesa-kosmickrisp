@@ -96,6 +96,11 @@ fail_heap:
 void
 kk_destroy_bo(struct kk_device *dev, struct kk_bo *bo)
 {
+   if (bo->is_lazy) {
+      FREE(bo);
+      return;
+   }
+
    /* We may only have a mapped buffer, for example if the memory was imported
     * from a host pointer */
    if (bo->mtl_handle)
@@ -169,6 +174,8 @@ kk_bo_unmap(struct kk_device *dev, struct kk_bo *bo, void *addr, bool reserved)
 void
 kk_bo_set_label(struct kk_bo *bo, const char *label)
 {
+   if (bo->is_lazy)
+      return;
    if (bo->mtl_handle)
       mtl_heap_set_label(bo->mtl_handle, label);
    if (bo->map)

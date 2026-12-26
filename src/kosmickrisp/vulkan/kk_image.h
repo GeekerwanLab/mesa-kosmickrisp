@@ -53,6 +53,9 @@ struct kk_image {
    /* Forces alpha value to be one when creating views. Needed for WSI */
    bool wsi_opaque_alpha;
 
+   /* True when backed by MTLStorageModeMemoryless (transient attachment only) */
+   bool memoryless;
+
    uint8_t plane_count;
    struct kk_image_plane planes[3];
 };

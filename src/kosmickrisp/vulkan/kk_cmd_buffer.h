@@ -120,6 +120,7 @@ struct kk_attachment {
    VkAttachmentLoadOp load_op;
    VkAttachmentStoreOp store_op;
    VkClearValue clear_value;
+   bool is_memoryless;
 };
 
 struct kk_rendering_state {
@@ -147,6 +148,7 @@ struct kk_rendering_state {
    VkSampleLocationEXT sample_locations[KK_MAX_SAMPLES];
    bool force_attachment_store;
    bool rendering_to_whole_framebuffer;
+   bool has_memoryless_att;
 };
 
 /* Dirty tracking bits for state not tracked by vk_dynamic_graphics_state or

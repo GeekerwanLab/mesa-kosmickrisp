@@ -156,6 +156,19 @@ mtl_sparse_tile_count(mtl_device *device, struct kk_image_layout *layout,
 }
 
 /* Resource creation */
+bool
+mtl_memoryless_enabled(void)
+{
+   return false;
+}
+
+mtl_texture *
+mtl_new_memoryless_texture_with_descriptor(mtl_device *device,
+                                           const struct kk_image_layout *layout)
+{
+   return NULL;
+}
+
 mtl_buffer *
 mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
                                   uint64_t size_B)

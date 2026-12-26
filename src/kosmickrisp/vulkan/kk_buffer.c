@@ -81,10 +81,17 @@ kk_GetDeviceBufferMemoryRequirements(
       pdev, pInfo->pCreateInfo->size, pInfo->pCreateInfo->usage,
       pInfo->pCreateInfo->flags);
 
+   uint32_t memory_types = BITFIELD_MASK(pdev->mem_type_count);
+   for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
+      if (pdev->mem_types[i].propertyFlags &
+          VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
+         memory_types &= ~BITFIELD_BIT(i);
+   }
+
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){
       .size = align64(pInfo->pCreateInfo->size, alignment),
       .alignment = alignment,
-      .memoryTypeBits = BITFIELD_MASK(pdev->mem_type_count),
+      .memoryTypeBits = memory_types,
    };
 
    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
@@ -162,6 +169,9 @@ kk_bind_buffer_memory(struct kk_device *dev, const VkBindBufferMemoryInfo *info)
    // Do the actual memory binding
    VK_FROM_HANDLE(kk_device_memory, mem, info->memory);
    VK_FROM_HANDLE(kk_buffer, buffer, info->buffer);
+
+   if (mem->bo->is_lazy)
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
    if (mem->bo->mtl_handle) {
       buffer->metal.handle = mtl_new_buffer_with_length(

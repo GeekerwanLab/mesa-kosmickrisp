@@ -60,10 +60,13 @@ kk_attachment_init(struct kk_attachment *att,
    }
 
    VK_FROM_HANDLE(kk_image_view, iview, info->imageView);
+   const struct kk_image *image =
+      container_of(iview->vk.image, struct kk_image, vk);
    *att = (struct kk_attachment){
       .flags = vk_get_rendering_attachment_flags(info),
       .vk_format = iview->vk.format,
       .iview = iview,
+      .is_memoryless = image->memoryless,
    };
 
    if (info->resolveMode != VK_RESOLVE_MODE_NONE) {
@@ -144,10 +147,16 @@ kk_fill_common_attachment_description(
                              info->load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
                             info->store_op == VK_ATTACHMENT_STORE_OP_NONE;
 
-   enum mtl_load_action load_action =
-      force_attachment_load
-         ? MTL_LOAD_ACTION_LOAD
-         : vk_attachment_load_op_to_mtl_load_action(info->load_op);
+   enum mtl_load_action load_action;
+   if (info->is_memoryless) {
+      load_action = (info->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+                       ? MTL_LOAD_ACTION_CLEAR
+                       : MTL_LOAD_ACTION_DONT_CARE;
+   } else {
+      load_action = force_attachment_load
+                       ? MTL_LOAD_ACTION_LOAD
+                       : vk_attachment_load_op_to_mtl_load_action(info->load_op);
+   }
 
    mtl_render_pass_attachment_descriptor_set_load_action(descriptor,
                                                          load_action);
@@ -276,6 +285,7 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       kk_attachment_init(&render->color_att[i],
                          &pRenderingInfo->pColorAttachments[i]);
+      render->has_memoryless_att |= render->color_att[i].is_memoryless;
       kk_merge_render_iview(&framebuffer_extent, render->color_att[i].iview);
       does_any_attachment_clear |=
          (pRenderingInfo->pColorAttachments[i].loadOp ==
@@ -291,6 +301,8 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    kk_attachment_init(&render->depth_att, pRenderingInfo->pDepthAttachment);
    kk_attachment_init(&render->stencil_att, pRenderingInfo->pStencilAttachment);
+   render->has_memoryless_att |= render->depth_att.is_memoryless ||
+                                 render->stencil_att.is_memoryless;
    kk_merge_render_iview(&framebuffer_extent,
                          render->depth_att.iview ?: render->stencil_att.iview);
 
@@ -451,23 +463,23 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    mtl_render_pass_descriptor_set_visibility_accumulate(pass_descriptor, true);
 
    /* Store descriptor in case we need to restart the pass at pipeline barrier,
-    * but force loads */
+    * but force loads (skipping Memoryless attachments, which cannot Load). */
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       const struct kk_image_view *iview = render->color_att[i].iview;
-      if (!iview)
+      if (!iview || render->color_att[i].is_memoryless)
          continue;
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_color_attachment(pass_descriptor, i);
       mtl_render_pass_attachment_descriptor_set_load_action(
          attachment_descriptor, MTL_LOAD_ACTION_LOAD);
    }
-   if (render->depth_att.iview) {
+   if (render->depth_att.iview && !render->depth_att.is_memoryless) {
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_depth_attachment(pass_descriptor);
       mtl_render_pass_attachment_descriptor_set_load_action(
          attachment_descriptor, MTL_LOAD_ACTION_LOAD);
    }
-   if (render->stencil_att.iview) {
+   if (render->stencil_att.iview && !render->stencil_att.is_memoryless) {
       mtl_render_pass_attachment_descriptor *attachment_descriptor =
          mtl_render_pass_descriptor_get_stencil_attachment(pass_descriptor);
       mtl_render_pass_attachment_descriptor_set_load_action(

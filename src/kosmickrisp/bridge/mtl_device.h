@@ -65,6 +65,9 @@ struct mtl_size mtl_sparse_tile_count(mtl_device *device,
                                       struct mtl_size tile_size);
 
 /* Resource creation */
+bool mtl_memoryless_enabled(void);
+mtl_texture *mtl_new_memoryless_texture_with_descriptor(
+   mtl_device *device, const struct kk_image_layout *layout);
 mtl_buffer *mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
                                               uint64_t size_B);
 mtl_command_allocator *mtl_new_command_allocator(mtl_device *device);

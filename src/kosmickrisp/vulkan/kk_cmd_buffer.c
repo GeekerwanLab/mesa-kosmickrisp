@@ -335,6 +335,12 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 {
    /* If we are inside render, we need to force a restart later */
    if (cmd->metal.render) {
+      if (cmd->state.gfx.render.has_memoryless_att) {
+         static uint32_t warned = 0u;
+         if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
+            fprintf(stderr,
+                    "[kk-memoryless] warning: forced split on memoryless pass\n");
+      }
       kk_apply_attachment_store_ops(cmd, true);
       cs_end(cmd);
       kk_cmd_buffer_dirty_all_gfx(cmd);
@@ -454,6 +460,47 @@ kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd, uint64_t addr)
  * no split is needed.
  */
 static bool
+kk_barrier_touches_attachment(const struct kk_rendering_state *render,
+                              VkImage img)
+{
+   VK_FROM_HANDLE(kk_image, target, img);
+   if (!target)
+      return false;
+
+   for (uint32_t i = 0; i < render->color_att_count; i++) {
+      if (render->color_att[i].iview &&
+          render->color_att[i].iview->vk.image == &target->vk)
+         return true;
+      if (render->color_att[i].resolve_iview &&
+          render->color_att[i].resolve_iview->vk.image == &target->vk)
+         return true;
+   }
+   if (render->depth_att.iview &&
+       render->depth_att.iview->vk.image == &target->vk)
+      return true;
+   if (render->stencil_att.iview &&
+       render->stencil_att.iview->vk.image == &target->vk)
+      return true;
+   return false;
+}
+
+static bool
+kk_barrier_affects_render_pass(const struct kk_cmd_buffer *cmd,
+                               const VkDependencyInfo *dep)
+{
+   if (dep->memoryBarrierCount > 0)
+      return true;
+
+   const struct kk_rendering_state *render = &cmd->state.gfx.render;
+   for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
+      if (kk_barrier_touches_attachment(render,
+                                        dep->pImageMemoryBarriers[i].image))
+         return true;
+   }
+   return false;
+}
+
+static bool
 kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
                                   const VkDependencyInfo *dep)
 {
@@ -474,19 +521,29 @@ kk_barrier_requires_encoder_split(struct kk_cmd_buffer *cmd,
    struct kk_rendering_state *render = &cmd->state.gfx.render;
    const bool has_ds =
       render->depth_att.iview != NULL || render->stencil_att.iview != NULL;
+   const bool light = mtl_light_barriers_enabled();
+   const bool has_global = dep->memoryBarrierCount > 0;
 
    VkAccessFlags2 src = 0, dst = 0;
    for (uint32_t i = 0; i < dep->memoryBarrierCount; i++) {
       src |= dep->pMemoryBarriers[i].srcAccessMask;
       dst |= dep->pMemoryBarriers[i].dstAccessMask;
    }
-   for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
-      src |= dep->pBufferMemoryBarriers[i].srcAccessMask;
-      dst |= dep->pBufferMemoryBarriers[i].dstAccessMask;
+   if (!light || has_global) {
+      for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; i++) {
+         src |= dep->pBufferMemoryBarriers[i].srcAccessMask;
+         dst |= dep->pBufferMemoryBarriers[i].dstAccessMask;
+      }
    }
    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; i++) {
-      src |= dep->pImageMemoryBarriers[i].srcAccessMask;
-      dst |= dep->pImageMemoryBarriers[i].dstAccessMask;
+      const VkImageMemoryBarrier2 *imb = &dep->pImageMemoryBarriers[i];
+      if (!light || has_global ||
+          kk_barrier_touches_attachment(render, imb->image) ||
+          (imb->srcAccessMask & (VK_ACCESS_2_SHADER_WRITE_BIT |
+                                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT))) {
+         src |= imb->srcAccessMask;
+         dst |= imb->dstAccessMask;
+      }
    }
 
    if (src & any_write_access)
@@ -595,12 +652,19 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool alias = cmd->uses_heap || cmd->uses_occlusion;
 
    if (cmd->metal.render) {
-      /* Multisample attachments require render pass split always. Then based on
-       * the barrier and if we are using depth/stencil or not, we may have to
-       * break the render pass. See comment in kk_barrier_requires_encoder_split
-       */
-      if (cmd->state.gfx.render.samples > 1 ||
+      /* With MADEIRA_KK_LIGHT_BARRIERS enabled, avoid blindly splitting MSAA
+       * render passes on unrelated buffer/external image barriers. */
+      const bool msaa_split =
+         cmd->state.gfx.render.samples > 1 &&
+         (!light || kk_barrier_affects_render_pass(cmd, pDependencyInfo));
+      if (msaa_split ||
           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
+         if (cmd->state.gfx.render.has_memoryless_att) {
+            static uint32_t warned = 0u;
+            if (!__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
+               fprintf(stderr,
+                       "[kk-memoryless] warning: forced split on memoryless pass\n");
+         }
          kk_apply_attachment_store_ops(cmd, true);
          cs_end(cmd);
          cs_start_render(cmd);
@@ -1053,6 +1117,12 @@ kk_get_attachment_store_op(const struct kk_attachment *attachment,
 {
    bool renderpass_resolve = kk_attachment_do_renderpass_resolve(
       attachment, rendering_to_whole_framebuffer, aspect);
+
+   if (attachment->is_memoryless) {
+      return renderpass_resolve ? MTL_STORE_ACTION_MULTISAMPLE_RESOLVE
+                                : MTL_STORE_ACTION_DONT_CARE;
+   }
+
    force_store |=
       attachment->resolve_mode != VK_RESOLVE_MODE_NONE && !renderpass_resolve;
 
@@ -1124,14 +1194,14 @@ kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
 
    if (render->depth_att.iview) {
       if (depth_store_action == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE &&
-          ds_force_ms_store)
+          ds_force_ms_store && !render->depth_att.is_memoryless)
          depth_store_action = MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
 
       mtl_render_set_depth_store_action(encoder, depth_store_action);
    }
    if (render->stencil_att.iview) {
       if (stencil_store_action == MTL_STORE_ACTION_MULTISAMPLE_RESOLVE &&
-          ds_force_ms_store)
+          ds_force_ms_store && !render->stencil_att.is_memoryless)
          stencil_store_action = MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE;
 
       mtl_render_set_stencil_store_action(encoder, stencil_store_action);
