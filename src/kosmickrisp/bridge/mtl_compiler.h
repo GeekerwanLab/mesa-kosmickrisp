@@ -19,6 +19,7 @@ enum mtl_pixel_format;
 mtl_compiler *mtl_new_compiler(mtl_device *device);
 void mtl_compiler_set_archive_dir(mtl_compiler *compiler, const char *dir_path);
 void mtl_compiler_flush_archive(mtl_compiler *compiler);
+void mtl_compiler_register_mem_stats(uint64_t (*pc_entries_fn)(void));
 
 /* Library */
 mtl_library *

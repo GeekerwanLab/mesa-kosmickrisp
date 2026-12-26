@@ -166,6 +166,7 @@ struct vk_pipeline_cache {
    /* A prune replaces the set while keeping cache availability constant. */
    bool has_object_cache;
    int64_t last_prune_ns;
+   uint32_t inserts_since_prune;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(vk_pipeline_cache, base, VkPipelineCache,
@@ -270,6 +271,9 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
 
 bool
 vk_pipeline_cache_disk_io(const void *stream);
+
+uint64_t
+vk_pipeline_cache_total_entries(void);
 
 void
 vk_pipeline_cache_drop_object(struct vk_pipeline_cache *cache,

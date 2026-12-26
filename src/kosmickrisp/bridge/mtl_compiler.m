@@ -89,6 +89,54 @@ static uint64_t g_lib_rot_misses = 0;
 static uint64_t g_lib_rot_count = 0;
 static NSUInteger g_lib_rot_every = 0;
 static BOOL g_lib_rot_inited = NO;
+static uint64_t g_archive_chunks = 0;
+static uint64_t (*g_pc_entries_fn)(void) = NULL;
+static pthread_once_t g_mem_log_once = PTHREAD_ONCE_INIT;
+static int g_mem_log_enabled = 0;
+static uint64_t g_mem_log_last_ns = 0;
+
+static void
+kk_mem_log_init(void)
+{
+   const char *env = getenv("MADEIRA_KK_MEM_LOG");
+   g_mem_log_enabled = (env && strcmp(env, "1") == 0) ? 1 : 0;
+}
+
+static void
+kk_mem_log_maybe(void)
+{
+   pthread_once(&g_mem_log_once, kk_mem_log_init);
+   if (!g_mem_log_enabled)
+      return;
+   uint64_t now = kk_now_ns();
+   uint64_t last = __atomic_load_n(&g_mem_log_last_ns, __ATOMIC_RELAXED);
+   if (last != 0 && now - last < 30ULL * 1000000000ULL)
+      return;
+   if (!__atomic_compare_exchange_n(&g_mem_log_last_ns, &last, now, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return;
+   uint64_t (*pc_fn)(void) = __atomic_load_n(&g_pc_entries_fn, __ATOMIC_ACQUIRE);
+   uint64_t pc_entries = pc_fn ? pc_fn() : 0;
+   pthread_mutex_lock(&g_lib_cache_lock);
+   NSUInteger lib_cache = g_lib_cache_count;
+   pthread_mutex_unlock(&g_lib_cache_lock);
+   uint64_t chunks = __atomic_load_n(&g_archive_chunks, __ATOMIC_RELAXED);
+   uint64_t lib_rot = __atomic_load_n(&g_lib_rot_count, __ATOMIC_RELAXED);
+   uint64_t lib_rot_misses = __atomic_load_n(&g_lib_rot_misses, __ATOMIC_RELAXED);
+   uint64_t phys = kk_phys_footprint_mb();
+   malloc_statistics_t zstats = {0};
+   malloc_zone_statistics(malloc_default_zone(), &zstats);
+   fprintf(stderr,
+           "[kk-mem] periodic: object_cache.entries=%llu lib_cache=%lu chunks=%llu lib_rot=%llu (misses=%llu) phys=%lluMB default_zone=%.1f/%.1fMB\n",
+           (unsigned long long)pc_entries,
+           (unsigned long)lib_cache,
+           (unsigned long long)chunks,
+           (unsigned long long)lib_rot,
+           (unsigned long long)lib_rot_misses,
+           (unsigned long long)phys,
+           zstats.size_in_use / (1024.0 * 1024.0),
+           zstats.size_allocated / (1024.0 * 1024.0));
+}
 
 static NSUInteger kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger maxVal);
 
@@ -304,7 +352,7 @@ kk_compile_library_rotating(id<MTL4Compiler> fallback,
 
    if (doRotate) {
       pthread_rwlock_wrlock(&g_lib_comp_lock);
-      uint64_t gen = ++g_lib_rot_count;
+      uint64_t gen = __atomic_add_fetch(&g_lib_rot_count, 1, __ATOMIC_RELAXED);
       MTL4CompilerDescriptor *cdesc = [[MTL4CompilerDescriptor new] autorelease];
       cdesc.label = [NSString stringWithFormat:@"kk-lib-%llu", (unsigned long long)gen];
       NSError *cerr = nil;
@@ -507,6 +555,8 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
    }
 
    _snapshot = [_archives copy];
+   if (_archives.count > 0)
+      __atomic_fetch_add(&g_archive_chunks, (uint64_t)_archives.count, __ATOMIC_RELAXED);
    fprintf(stderr,
            "[kk-archive] loaded %lu chunk(s) (%.1f MB) from %s (chunk=%lu max=%llu MB)\n",
            (unsigned long)_archives.count,
@@ -568,6 +618,8 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
       [_captureCompiler release];
       _captureCompiler = nil;
    }
+   if (_archives.count > 0)
+      __atomic_fetch_sub(&g_archive_chunks, (uint64_t)_archives.count, __ATOMIC_RELAXED);
    [_snapshot release];
    [_archives release];
    [_dirPath release];
@@ -780,6 +832,7 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
                if (arch != nil &&
                    !__atomic_load_n(&g_archive_exiting, __ATOMIC_RELAXED)) {
                   [_archives addObject:arch];
+                  __atomic_fetch_add(&g_archive_chunks, 1, __ATOMIC_RELAXED);
                   [_snapshot release];
                   _snapshot = [_archives copy];
                }
@@ -974,6 +1027,12 @@ mtl_compiler_set_archive_dir(mtl_compiler *compiler, const char *dir_path)
 }
 
 void
+mtl_compiler_register_mem_stats(uint64_t (*pc_entries_fn)(void))
+{
+   __atomic_store_n(&g_pc_entries_fn, pc_entries_fn, __ATOMIC_RELEASE);
+}
+
+void
 mtl_compiler_flush_archive(mtl_compiler *compiler)
 {
    if (compiler == NULL)
@@ -1104,7 +1163,7 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
                rdesc.source = patched;
                rdesc.options = opts;
                NSError *rerr = nil;
-               lib = [comp newLibraryWithDescriptor:rdesc error:&rerr];
+               lib = kk_compile_library_rotating(comp, rdesc, &rerr);
                if (lib != nil) {
                   uint64_t n = __atomic_add_fetch(&g_vs_subgroup_fixed, 1,
                                                   __ATOMIC_RELAXED);
@@ -1133,6 +1192,7 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
          kk_lib_cache_store(cacheKey, lib);
       }
 
+      kk_mem_log_maybe();
       return lib;
    }
 }
@@ -1182,6 +1242,7 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
                  error ? [error.localizedDescription UTF8String] : "unknown");
       }
 
+      kk_mem_log_maybe();
       return pipeline;
    }
 }
@@ -1292,6 +1353,7 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
                  error ? [error.localizedDescription UTF8String] : "unknown");
       }
 
+      kk_mem_log_maybe();
       return pipeline;
    }
 }

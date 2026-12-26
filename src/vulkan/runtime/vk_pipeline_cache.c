@@ -64,6 +64,40 @@ get_disk_cache(const struct vk_pipeline_cache *cache)
 static _Thread_local const void *disk_io_stream;
 static once_flag disk_config_once = ONCE_FLAG_INIT;
 static uint32_t sentinel_bytes = 131072;
+static once_flag auto_prune_once = ONCE_FLAG_INIT;
+static bool auto_prune_enabled = true;
+static int64_t total_object_cache_entries = 0;
+
+#define KK_AUTO_PRUNE_INSERTS 512u
+#define KK_AUTO_PRUNE_MIN_ENTRIES 64u
+#define KK_AUTO_PRUNE_INTERVAL_NS (30LL * 1000000000LL)
+
+static void
+init_auto_prune(void)
+{
+   const char *env = getenv("KK_AUTO_PRUNE");
+   if (env && env[0] == '0' && env[1] == '\0')
+      auto_prune_enabled = false;
+}
+
+static uint64_t
+kk_pc_phys_footprint_mb(void)
+{
+#ifdef __APPLE__
+   task_vm_info_data_t vminfo;
+   mach_msg_type_number_t vmcount = TASK_VM_INFO_COUNT;
+   if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vminfo, &vmcount) == KERN_SUCCESS)
+      return (uint64_t)(vminfo.phys_footprint / (1024ULL * 1024ULL));
+#endif
+   return 0;
+}
+
+uint64_t
+vk_pipeline_cache_total_entries(void)
+{
+   int64_t v = __atomic_load_n(&total_object_cache_entries, __ATOMIC_RELAXED);
+   return v > 0 ? (uint64_t)v : 0;
+}
 
 static void
 init_disk_config(void)
@@ -218,6 +252,7 @@ vk_pipeline_cache_remove_object(struct vk_pipeline_cache *cache,
          vk_pipeline_cache_object_unref(cache->base.device, object);
 
       _mesa_set_remove(cache->object_cache, entry);
+      __atomic_fetch_sub(&total_object_cache_entries, 1, __ATOMIC_RELAXED);
    }
 }
 
@@ -368,10 +403,13 @@ vk_pipeline_cache_insert_object(struct vk_pipeline_cache *cache,
       result = vk_pipeline_cache_object_ref((void *)entry->key);
    } else {
       result = object;
-      if (!cache->weak_ref)
+      __atomic_fetch_add(&total_object_cache_entries, 1, __ATOMIC_RELAXED);
+      if (!cache->weak_ref) {
+         cache->inserts_since_prune++;
          vk_pipeline_cache_object_ref(result);
-      else
+      } else {
          vk_pipeline_cache_object_weak_ref(cache, result);
+      }
    }
    vk_pipeline_cache_unlock(cache);
 
@@ -379,6 +417,86 @@ vk_pipeline_cache_insert_object(struct vk_pipeline_cache *cache,
       vk_pipeline_cache_object_unref(cache->base.device, object);
    }
    return result;
+}
+
+/* cache->lock must be held when calling. */
+static struct set *
+vk_pipeline_cache_swap_prune_locked(struct vk_pipeline_cache *cache,
+                                    int64_t now_ns)
+{
+   struct set *fresh = _mesa_set_create(NULL, object_key_hash, object_keys_equal);
+   if (fresh == NULL)
+      return NULL;
+   struct set *old = cache->object_cache;
+   if (old != NULL && old->entries > 0)
+      __atomic_fetch_sub(&total_object_cache_entries,
+                         (int64_t)old->entries, __ATOMIC_RELAXED);
+   cache->object_cache = fresh;
+   cache->last_prune_ns = now_ns;
+   cache->inserts_since_prune = 0;
+   return old;
+}
+
+static void
+vk_pipeline_cache_finish_prune(struct vk_pipeline_cache *cache,
+                               struct set *prune_set,
+                               uint64_t phys_before,
+                               const char *reason,
+                               int pdata_flag)
+{
+   uint32_t dropped = prune_set->entries;
+   set_foreach(prune_set, entry) {
+      vk_pipeline_cache_object_unref(cache->base.device, (void *)entry->key);
+   }
+   _mesa_set_destroy(prune_set, NULL);
+   uint64_t phys_after = phys_before;
+#ifdef __APPLE__
+   malloc_zone_pressure_relief(NULL, 0);
+   phys_after = kk_pc_phys_footprint_mb();
+#endif
+   fprintf(stderr,
+           "[kk-mem] pruned pipeline cache: dropped=%u phys=%llu->%lluMB (pData=%d reason=%s)\n",
+           dropped, (unsigned long long)phys_before,
+           (unsigned long long)phys_after, pdata_flag, reason);
+}
+
+static void
+vk_pipeline_cache_maybe_auto_prune(struct vk_pipeline_cache *cache)
+{
+   call_once(&auto_prune_once, init_auto_prune);
+   if (!auto_prune_enabled || cache == NULL || cache->weak_ref ||
+       !cache->has_object_cache || !use_disk_cache(cache))
+      return;
+
+   int64_t now_ns = os_time_get_nano();
+   struct set *prune_set = NULL;
+   uint64_t phys_before = 0;
+   const char *reason = NULL;
+
+   vk_pipeline_cache_lock(cache);
+   if (cache->object_cache != NULL && cache->object_cache->entries > 0) {
+      uint32_t entries = cache->object_cache->entries;
+      if (cache->inserts_since_prune >= KK_AUTO_PRUNE_INSERTS) {
+         reason = "auto-count";
+      } else if (entries >= KK_AUTO_PRUNE_MIN_ENTRIES &&
+                 (now_ns - cache->last_prune_ns) >= KK_AUTO_PRUNE_INTERVAL_NS) {
+         reason = "auto-time";
+      } else if (entries >= 512 &&
+                 (now_ns - cache->last_prune_ns) > 15LL * 1000000000LL) {
+         phys_before = kk_pc_phys_footprint_mb();
+         if (phys_before > 6500)
+            reason = "auto-pressure";
+      }
+      if (reason != NULL)
+         prune_set = vk_pipeline_cache_swap_prune_locked(cache, now_ns);
+   }
+   vk_pipeline_cache_unlock(cache);
+
+   if (prune_set != NULL) {
+      if (phys_before == 0)
+         phys_before = kk_pc_phys_footprint_mb();
+      vk_pipeline_cache_finish_prune(cache, prune_set, phys_before, reason, 0);
+   }
 }
 
 struct vk_pipeline_cache_object *
@@ -428,7 +546,9 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
                                                           ops);
             free(data);
             if (object != NULL) {
-               return vk_pipeline_cache_insert_object(cache, object);
+               object = vk_pipeline_cache_insert_object(cache, object);
+               vk_pipeline_cache_maybe_auto_prune(cache);
+               return object;
             }
 
             /* Deserialization failed, there is likely an issue with the disk
@@ -469,6 +589,7 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
 
       vk_pipeline_cache_object_unref(cache->base.device, object);
       object = vk_pipeline_cache_insert_object(cache, real_object);
+      vk_pipeline_cache_maybe_auto_prune(cache);
    }
 
    assert(object->ops == ops);
@@ -509,6 +630,7 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
       }
    }
 
+   vk_pipeline_cache_maybe_auto_prune(cache);
    return inserted;
 }
 
@@ -547,8 +669,10 @@ vk_pipeline_cache_create_and_insert_object(struct vk_pipeline_cache *cache,
        vk_pipeline_cache_object_deserialize(cache, key_data, key_size, data,
                                             data_size, ops);
 
-   if (object)
+   if (object) {
       object = vk_pipeline_cache_insert_object(cache, object);
+      vk_pipeline_cache_maybe_auto_prune(cache);
+   }
 
    return object;
 }
@@ -738,6 +862,7 @@ vk_pipeline_cache_create(struct vk_device *device,
    memcpy(cache->header.uuid, pdevice_props.pipelineCacheUUID, VK_UUID_SIZE);
 
    simple_mtx_init(&cache->lock, mtx_plain);
+   cache->last_prune_ns = os_time_get_nano();
 
    if (info->force_enable ||
        debug_get_bool_option("VK_ENABLE_PIPELINE_CACHE", true)) {
@@ -759,6 +884,10 @@ vk_pipeline_cache_destroy(struct vk_pipeline_cache *cache,
                           const VkAllocationCallbacks *pAllocator)
 {
    if (cache->object_cache) {
+      if (cache->object_cache->entries > 0)
+         __atomic_fetch_sub(&total_object_cache_entries,
+                            (int64_t)cache->object_cache->entries,
+                            __ATOMIC_RELAXED);
       if (!cache->weak_ref) {
          set_foreach(cache->object_cache, entry) {
             vk_pipeline_cache_object_unref(cache->base.device, (void *)entry->key);
@@ -864,15 +993,7 @@ vk_common_GetPipelineCacheData(VkDevice _device,
 
       /* Swap strong references under the per-cache lock, unref outside. */
       struct set *prune_set = NULL;
-      uint64_t phys_before = 0;
-#ifdef __APPLE__
-      {
-         task_vm_info_data_t vminfo;
-         mach_msg_type_number_t vmcount = TASK_VM_INFO_COUNT;
-         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vminfo, &vmcount) == KERN_SUCCESS)
-            phys_before = (uint64_t)(vminfo.phys_footprint / (1024ULL * 1024ULL));
-      }
-#endif
+      uint64_t phys_before = kk_pc_phys_footprint_mb();
       int64_t last_prune_ns = cache->last_prune_ns;
       int64_t now_ns = os_time_get_nano();
       bool want_prune = !cache->weak_ref && cache->object_cache != NULL &&
@@ -880,36 +1001,14 @@ vk_common_GetPipelineCacheData(VkDevice _device,
                         ((pData != NULL && (now_ns - last_prune_ns) > 5LL * 1000000000LL) ||
                          (phys_before > 6500 && cache->object_cache->entries >= 512 &&
                           (now_ns - last_prune_ns) > 15LL * 1000000000LL));
-      if (want_prune) {
-         struct set *fresh = _mesa_set_create(NULL, object_key_hash, object_keys_equal);
-         if (fresh != NULL) {
-            prune_set = cache->object_cache;
-            cache->object_cache = fresh;
-            cache->last_prune_ns = now_ns;
-         }
-      }
+      if (want_prune)
+         prune_set = vk_pipeline_cache_swap_prune_locked(cache, now_ns);
       vk_pipeline_cache_unlock(cache);
 
       if (prune_set != NULL) {
-         uint32_t dropped = prune_set->entries;
-         set_foreach(prune_set, entry) {
-            vk_pipeline_cache_object_unref(cache->base.device, (void *)entry->key);
-         }
-         _mesa_set_destroy(prune_set, NULL);
-         uint64_t phys_after = phys_before;
-#ifdef __APPLE__
-         malloc_zone_pressure_relief(NULL, 0);
-         {
-            task_vm_info_data_t vminfo;
-            mach_msg_type_number_t vmcount = TASK_VM_INFO_COUNT;
-            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vminfo, &vmcount) == KERN_SUCCESS)
-               phys_after = (uint64_t)(vminfo.phys_footprint / (1024ULL * 1024ULL));
-         }
-#endif
-         fprintf(stderr,
-                 "[kk-mem] pruned pipeline cache: dropped=%u phys=%llu->%lluMB (pData=%d)\n",
-                 dropped, (unsigned long long)phys_before,
-                 (unsigned long long)phys_after, pData != NULL);
+         vk_pipeline_cache_finish_prune(cache, prune_set, phys_before,
+                                        pData != NULL ? "save" : "pressure",
+                                        pData != NULL);
       } else if (pData != NULL) {
 #ifdef __APPLE__
          malloc_zone_pressure_relief(NULL, 0);
@@ -1052,6 +1151,8 @@ vk_common_MergePipelineCaches(VkDevice _device,
          } else {
             /* We inserted src_object in dst so it needs a reference */
             assert(dst_entry->key == (const void *)src_object);
+            __atomic_fetch_add(&total_object_cache_entries, 1, __ATOMIC_RELAXED);
+            dst->inserts_since_prune++;
             vk_pipeline_cache_object_ref(src_object);
          }
       }
@@ -1060,6 +1161,7 @@ vk_common_MergePipelineCaches(VkDevice _device,
    }
 
    vk_pipeline_cache_unlock(dst);
+   vk_pipeline_cache_maybe_auto_prune(dst);
 
    return VK_SUCCESS;
 }

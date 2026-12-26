@@ -53,6 +53,7 @@ kk_setup_compiler_archive(struct kk_physical_device *pdev, mtl_compiler *handle)
 {
    if (handle == NULL)
       return;
+   mtl_compiler_register_mem_stats(vk_pipeline_cache_total_entries);
    if (pdev->vk.disk_cache && !pdev->vk.disk_cache->path_init_failed &&
        pdev->vk.disk_cache->path) {
       char archive_dir[PATH_MAX];

@@ -25,6 +25,11 @@ mtl_compiler_flush_archive(mtl_compiler *compiler)
 {
 }
 
+void
+mtl_compiler_register_mem_stats(uint64_t (*pc_entries_fn)(void))
+{
+}
+
 /* Library */
 mtl_library *
 mtl_new_library(mtl_compiler *compiler, const char *src,

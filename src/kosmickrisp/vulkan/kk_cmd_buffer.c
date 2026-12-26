@@ -44,6 +44,10 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
 
    kk_cmd_release_dynamic_ds_state(cmd);
+   if (cmd->state.gfx.render_pass_descriptor) {
+      mtl_release(cmd->state.gfx.render_pass_descriptor);
+      cmd->state.gfx.render_pass_descriptor = NULL;
+   }
    kk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
    kk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
 
