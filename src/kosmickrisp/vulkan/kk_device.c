@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/disk_cache_os.h"
 #include "kk_device.h"
 
 #include "kk_buffer.h"
@@ -47,13 +48,42 @@ kk_init_compiler_table()
    simple_mtx_init(&compilers_ht_lock, mtx_plain);
 }
 
+static void
+kk_setup_compiler_archive(struct kk_physical_device *pdev, mtl_compiler *handle)
+{
+   if (handle == NULL)
+      return;
+   if (pdev->vk.disk_cache && !pdev->vk.disk_cache->path_init_failed &&
+       pdev->vk.disk_cache->path) {
+      char archive_dir[PATH_MAX];
+      int written = snprintf(archive_dir, sizeof(archive_dir),
+               "%s/mtl4-archives/v1-fam%u-msl%u-wa%llx",
+               pdev->vk.disk_cache->path,
+               (unsigned)pdev->info.gpu_apple_family,
+               (unsigned)pdev->info.msl_version,
+               (unsigned long long)pdev->settings.disabled_workarounds);
+      if (written > 0 && (size_t)written < sizeof(archive_dir))
+         mtl_compiler_set_archive_dir(handle, archive_dir);
+   } else {
+      fprintf(stderr,
+              "[kk-archive] skipped: disk_cache=%p path_init_failed=%d path=%s\n",
+              (void *)pdev->vk.disk_cache,
+              pdev->vk.disk_cache ? pdev->vk.disk_cache->path_init_failed : -1,
+              (pdev->vk.disk_cache && pdev->vk.disk_cache->path)
+                 ? pdev->vk.disk_cache->path
+                 : "(null)");
+   }
+}
+
 static mtl_compiler *
 kk_acquire_compiler(struct kk_device *dev)
 {
    /* KK_WORKAROUND_11 */
    struct kk_physical_device *pdev = kk_device_physical(dev);
    if (pdev->settings.disabled_workarounds & BITFIELD64_BIT(11)) {
-      return mtl_new_compiler(dev->mtl_handle);
+      mtl_compiler *handle = mtl_new_compiler(dev->mtl_handle);
+      kk_setup_compiler_archive(pdev, handle);
+      return handle;
    }
 
    call_once(&compilers_ht_once, kk_init_compiler_table);
@@ -78,6 +108,7 @@ kk_acquire_compiler(struct kk_device *dev)
       }
 
       compiler->refcount = 1;
+      kk_setup_compiler_archive(pdev, compiler->handle);
       _mesa_hash_table_insert(&compilers_ht, dev->mtl_handle, compiler);
    } else {
       compiler = ent->data;
@@ -94,6 +125,7 @@ kk_release_compiler(struct kk_device *dev)
    /* KK_WORKAROUND_11 */
    struct kk_physical_device *pdev = kk_device_physical(dev);
    if (pdev->settings.disabled_workarounds & BITFIELD64_BIT(11)) {
+      mtl_compiler_flush_archive(dev->mtl_compiler_handle);
       mtl_release(dev->mtl_compiler_handle);
       return;
    }
@@ -108,6 +140,7 @@ kk_release_compiler(struct kk_device *dev)
 
       if (compiler->refcount == 0) {
          _mesa_hash_table_remove(&compilers_ht, ent);
+         mtl_compiler_flush_archive(compiler->handle);
          mtl_release(compiler->handle);
          ralloc_free(compiler);
       }
