@@ -18,24 +18,42 @@
 
 #include "util/format/u_format.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 
+#define KK_COPY_BATCH_DEFAULT_MAX_BYTES (4ull << 20)
+
 static pthread_once_t g_copy_batch_barrier_once = PTHREAD_ONCE_INIT;
-static bool g_copy_batch_barrier_enabled = true;
+static uint64_t g_copy_batch_max_bytes = KK_COPY_BATCH_DEFAULT_MAX_BYTES;
 
 static void
 kk_copy_batch_barrier_env_init(void)
 {
    const char *env = getenv("MADEIRA_KK_COPY_BATCH_BARRIER");
-   g_copy_batch_barrier_enabled = !(env && env[0] == '0' && env[1] == '\0');
+   if (env && env[0] == '0' && env[1] == '\0') {
+      g_copy_batch_max_bytes = 0ull;
+      return;
+   }
+
+   uint64_t max_bytes = KK_COPY_BATCH_DEFAULT_MAX_BYTES;
+   const char *max_env = getenv("MADEIRA_KK_COPY_BATCH_MAX_BYTES");
+   if (max_env && max_env[0] != '\0' && max_env[0] >= '0' &&
+       max_env[0] <= '9') {
+      char *end = NULL;
+      errno = 0;
+      unsigned long long parsed = strtoull(max_env, &end, 10);
+      if (errno == 0 && end != max_env && *end == '\0')
+         max_bytes = (uint64_t)parsed;
+   }
+   g_copy_batch_max_bytes = max_bytes;
 }
 
-static bool
-kk_copy_batch_barrier_enabled(void)
+static uint64_t
+kk_copy_batch_max_bytes(void)
 {
    pthread_once(&g_copy_batch_barrier_once, kk_copy_batch_barrier_env_init);
-   return g_copy_batch_barrier_enabled;
+   return g_copy_batch_max_bytes;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -250,7 +268,17 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
     */
    const uint32_t layer_count =
       vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
-   if (layer_count > 1u && kk_copy_batch_barrier_enabled()) {
+   const uint64_t depth =
+      region->extent.depth ? (uint64_t)region->extent.depth : 1ull;
+   uint64_t total_copy_bytes = 0ull;
+   const bool copy_bytes_valid =
+      !__builtin_mul_overflow((uint64_t)layer_count,
+                              (uint64_t)info.buffer_slice_size_B,
+                              &total_copy_bytes) &&
+      !__builtin_mul_overflow(total_copy_bytes, depth, &total_copy_bytes);
+   const uint64_t batch_max_bytes = kk_copy_batch_max_bytes();
+   if (layer_count > 1u && copy_bytes_valid && total_copy_bytes > 0u &&
+       total_copy_bytes <= batch_max_bytes) {
       const uint64_t base_offset = buffer_offset;
       for (uint32_t slice_idx = 0; slice_idx < layer_count; ++slice_idx) {
          info.mtl_data.image = src_plane->mtl_handle;
