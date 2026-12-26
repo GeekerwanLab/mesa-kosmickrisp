@@ -1702,6 +1702,28 @@ kk_gather_ds_info(const struct vk_depth_stencil_state *ds, bool has_depth,
    }
 }
 
+DERIVE_HASH_TABLE(kk_ds_state_key);
+
+void
+kk_ds_state_cache_init(struct kk_device *dev)
+{
+   simple_mtx_init(&dev->ds_cache.lock, mtx_plain);
+   dev->ds_cache.ht = kk_ds_state_key_table_create(NULL);
+}
+
+void
+kk_ds_state_cache_finish(struct kk_device *dev)
+{
+   if (dev->ds_cache.ht) {
+      hash_table_foreach(dev->ds_cache.ht, entry) {
+         mtl_release((mtl_depth_stencil_state *)entry->data);
+      }
+      ralloc_free(dev->ds_cache.ht);
+      dev->ds_cache.ht = NULL;
+   }
+   simple_mtx_destroy(&dev->ds_cache.lock);
+}
+
 mtl_depth_stencil_state *
 kk_compile_depth_stencil_state(struct kk_device *device,
                                const struct vk_depth_stencil_state *ds,
@@ -1709,7 +1731,63 @@ kk_compile_depth_stencil_state(struct kk_device *device,
 {
    struct kk_shader_info info = {};
    kk_gather_ds_info(ds, has_depth, has_stencil, &info);
-   return kk_compile_ds_state(device, &info);
+
+   struct kk_ds_state_key key = {0};
+   key.depth_write_enable = info.vs.has_depth_write ? 1u : 0u;
+   key.depth_compare_op = (uint8_t)info.vs.depth_compare_op;
+   key.stencil_test_enable = info.vs.has_stencil_test ? 1u : 0u;
+   if (info.vs.has_stencil_test) {
+      key.front.fail = (uint8_t)info.vs.stencil_front.fail;
+      key.front.pass = (uint8_t)info.vs.stencil_front.pass;
+      key.front.depth_fail = (uint8_t)info.vs.stencil_front.depth_fail;
+      key.front.compare = (uint8_t)info.vs.stencil_front.compare;
+      key.front.compare_mask = info.vs.stencil_front.compare_mask;
+      key.front.write_mask = info.vs.stencil_front.write_mask;
+
+      key.back.fail = (uint8_t)info.vs.stencil_back.fail;
+      key.back.pass = (uint8_t)info.vs.stencil_back.pass;
+      key.back.depth_fail = (uint8_t)info.vs.stencil_back.depth_fail;
+      key.back.compare = (uint8_t)info.vs.stencil_back.compare;
+      key.back.compare_mask = info.vs.stencil_back.compare_mask;
+      key.back.write_mask = info.vs.stencil_back.write_mask;
+   }
+
+   if (device->ds_cache.ht) {
+      simple_mtx_lock(&device->ds_cache.lock);
+      struct hash_entry *ent =
+         _mesa_hash_table_search(device->ds_cache.ht, &key);
+      if (ent) {
+         mtl_depth_stencil_state *cached =
+            (mtl_depth_stencil_state *)mtl_retain(ent->data);
+         simple_mtx_unlock(&device->ds_cache.lock);
+         return cached;
+      }
+      simple_mtx_unlock(&device->ds_cache.lock);
+   }
+
+   mtl_depth_stencil_state *state = kk_compile_ds_state(device, &info);
+   if (!state || !device->ds_cache.ht)
+      return state;
+
+   simple_mtx_lock(&device->ds_cache.lock);
+   struct hash_entry *ent = _mesa_hash_table_search(device->ds_cache.ht, &key);
+   if (ent) {
+      mtl_depth_stencil_state *cached =
+         (mtl_depth_stencil_state *)mtl_retain(ent->data);
+      simple_mtx_unlock(&device->ds_cache.lock);
+      mtl_release(state);
+      return cached;
+   }
+   if (device->ds_cache.ht->entries < 512u) {
+      struct kk_ds_state_key *stored =
+         ralloc(device->ds_cache.ht, struct kk_ds_state_key);
+      if (stored) {
+         *stored = key;
+         _mesa_hash_table_insert(device->ds_cache.ht, stored, mtl_retain(state));
+      }
+   }
+   simple_mtx_unlock(&device->ds_cache.lock);
+   return state;
 }
 
 /* Copies all msl shader data to the vertex and gathers information for pipeline

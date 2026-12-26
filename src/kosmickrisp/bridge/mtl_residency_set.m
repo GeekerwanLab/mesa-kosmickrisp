@@ -32,47 +32,37 @@ void
 mtl_residency_set_add_allocation(mtl_residency_set *residency_set,
                                  mtl_allocation *allocation)
 {
-   @autoreleasepool {
-      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
-      id<MTLAllocation> alloc = (id<MTLAllocation>)allocation;
-      [set addAllocation:alloc];
-   }
+   id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+   id<MTLAllocation> alloc = (id<MTLAllocation>)allocation;
+   [set addAllocation:alloc];
 }
 
 void
 mtl_residency_set_remove_allocation(mtl_residency_set *residency_set,
                                     mtl_allocation *allocation)
 {
-   @autoreleasepool {
-      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
-      id<MTLAllocation> alloc = (id<MTLAllocation>)allocation;
-      [set removeAllocation:alloc];
-   }
+   id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+   id<MTLAllocation> alloc = (id<MTLAllocation>)allocation;
+   [set removeAllocation:alloc];
 }
 
 void
 mtl_residency_set_commit(mtl_residency_set *residency_set)
 {
-   @autoreleasepool {
-      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
-      [set commit];
-   }
+   id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+   [set commit];
 }
 
 void
 mtl_residency_set_request_residency(mtl_residency_set *residency_set)
 {
-   @autoreleasepool {
-      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
-      [set requestResidency];
-   }
+   id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+   [set requestResidency];
 }
 
 void
 mtl_residency_set_end_residency(mtl_residency_set *residency_set)
 {
-   @autoreleasepool {
-      id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
-      [set endResidency];
-   }
+   id<MTLResidencySet> set = (id<MTLResidencySet>)residency_set;
+   [set endResidency];
 }

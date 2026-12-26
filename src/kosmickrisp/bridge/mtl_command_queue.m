@@ -58,42 +58,34 @@ void
 mtl_command_queue_add_residency_set(mtl_command_queue *cmd_queue,
                                     mtl_residency_set *set)
 {
-   @autoreleasepool {
-      id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)cmd_queue;
-      id<MTLResidencySet> s = (id<MTLResidencySet>)set;
-      return [queue addResidencySet:s];
-   }
+   id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)cmd_queue;
+   id<MTLResidencySet> s = (id<MTLResidencySet>)set;
+   return [queue addResidencySet:s];
 }
 
 void
 mtl_command_queue_remove_residency_set(mtl_command_queue *cmd_queue,
                                        mtl_residency_set *set)
 {
-   @autoreleasepool {
-      id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)cmd_queue;
-      id<MTLResidencySet> s = (id<MTLResidencySet>)set;
-      return [queue removeResidencySet:s];
-   }
+   id<MTL4CommandQueue> queue = (id<MTL4CommandQueue>)cmd_queue;
+   id<MTLResidencySet> s = (id<MTLResidencySet>)set;
+   return [queue removeResidencySet:s];
 }
 
 void
 mtl_signal_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
 {
-   @autoreleasepool {
-      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
-      id<MTLEvent> e = (id<MTLEvent>)event;
-      [q signalEvent:e value:value];
-   }
+   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+   id<MTLEvent> e = (id<MTLEvent>)event;
+   [q signalEvent:e value:value];
 }
 
 void
 mtl_wait_for_event(mtl_command_queue *queue, mtl_event *event, uint64_t value)
 {
-   @autoreleasepool {
-      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
-      id<MTLEvent> e = (id<MTLEvent>)event;
-      [q waitForEvent:e value:value];
-   }
+   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+   id<MTLEvent> e = (id<MTLEvent>)event;
+   [q waitForEvent:e value:value];
 }
 
 void
@@ -101,30 +93,24 @@ mtl_command_queue_commit(mtl_command_queue *queue,
                          mtl_command_buffer **command_buffers, uint32_t count,
                          mtl_commit_options *options)
 {
-   @autoreleasepool {
-      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
-      id<MTL4CommandBuffer> *cmds = (id<MTL4CommandBuffer> *)command_buffers;
-      MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
-      [q commit:cmds count:count options:opt];
-   }
+   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+   id<MTL4CommandBuffer> *cmds = (id<MTL4CommandBuffer> *)command_buffers;
+   MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
+   [q commit:cmds count:count options:opt];
 }
 
 void
 mtl_command_queue_wait_for_drawable(mtl_command_queue *queue, void *drawable)
 {
-   @autoreleasepool {
-      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
-      id<MTLDrawable> d = (id<MTLDrawable>)drawable;
-      [q waitForDrawable:d];
-   }
+   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+   id<MTLDrawable> d = (id<MTLDrawable>)drawable;
+   [q waitForDrawable:d];
 }
 
 void
 mtl_command_queue_signal_drawable(mtl_command_queue *queue, void *drawable)
 {
-   @autoreleasepool {
-      id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
-      id<MTLDrawable> d = (id<MTLDrawable>)drawable;
-      [q signalDrawable:d];
-   }
+   id<MTL4CommandQueue> q = (id<MTL4CommandQueue>)queue;
+   id<MTLDrawable> d = (id<MTLDrawable>)drawable;
+   [q signalDrawable:d];
 }

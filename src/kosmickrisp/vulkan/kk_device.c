@@ -381,6 +381,8 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (result != VK_SUCCESS)
       goto fail_query_table;
 
+   kk_ds_state_cache_init(dev);
+
    result = kk_device_init_lib(dev);
    if (result != VK_SUCCESS)
       goto fail_sampler_heap;
@@ -397,6 +399,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
    return VK_SUCCESS;
 
 fail_sampler_heap:
+   kk_ds_state_cache_finish(dev);
    kk_destroy_sampler_heap(dev, &dev->samplers);
 fail_query_table:
    kk_query_table_finish(dev, &dev->occlusion_queries);
@@ -444,6 +447,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    kk_device_finish_meta(dev);
    kk_device_finish_lib(dev);
    kk_query_table_finish(dev, &dev->occlusion_queries);
+   kk_ds_state_cache_finish(dev);
    kk_destroy_sampler_heap(dev, &dev->samplers);
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
 
@@ -494,6 +498,7 @@ kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
 {
    simple_mtx_lock(&dev->residency_set.mutex);
    mtl_residency_set_add_allocation(dev->residency_set.handle, heap);
+   __atomic_store_n(&dev->residency_set.dirty, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
 
@@ -502,6 +507,7 @@ kk_device_remove_heap_from_residency_set(struct kk_device *dev, mtl_heap *heap)
 {
    simple_mtx_lock(&dev->residency_set.mutex);
    mtl_residency_set_remove_allocation(dev->residency_set.handle, heap);
+   __atomic_store_n(&dev->residency_set.dirty, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
 
@@ -510,6 +516,7 @@ kk_device_add_buffer_to_residency_set(struct kk_device *dev, mtl_buffer *buffer)
 {
    simple_mtx_lock(&dev->residency_set.mutex);
    mtl_residency_set_add_allocation(dev->residency_set.handle, buffer);
+   __atomic_store_n(&dev->residency_set.dirty, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
 
@@ -519,15 +526,21 @@ kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
 {
    simple_mtx_lock(&dev->residency_set.mutex);
    mtl_residency_set_remove_allocation(dev->residency_set.handle, buffer);
+   __atomic_store_n(&dev->residency_set.dirty, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
 
 void
 kk_device_make_resources_resident(struct kk_device *dev)
 {
+   if (!__atomic_load_n(&dev->residency_set.dirty, __ATOMIC_ACQUIRE))
+      return;
    simple_mtx_lock(&dev->residency_set.mutex);
-   mtl_residency_set_commit(dev->residency_set.handle);
-   mtl_residency_set_request_residency(dev->residency_set.handle);
+   if (dev->residency_set.dirty) {
+      mtl_residency_set_commit(dev->residency_set.handle);
+      mtl_residency_set_request_residency(dev->residency_set.handle);
+      __atomic_store_n(&dev->residency_set.dirty, false, __ATOMIC_RELEASE);
+   }
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
 

@@ -31,6 +31,30 @@ struct vk_pipeline_cache;
 struct kk_residency_set {
    simple_mtx_t mutex;
    mtl_residency_set *handle;
+   bool dirty;
+};
+
+struct kk_ds_stencil_key {
+   uint8_t fail;
+   uint8_t pass;
+   uint8_t depth_fail;
+   uint8_t compare;
+   uint32_t compare_mask;
+   uint32_t write_mask;
+};
+
+struct kk_ds_state_key {
+   uint8_t depth_write_enable;
+   uint8_t depth_compare_op;
+   uint8_t stencil_test_enable;
+   uint8_t pad;
+   struct kk_ds_stencil_key front;
+   struct kk_ds_stencil_key back;
+};
+
+struct kk_ds_state_cache {
+   simple_mtx_t lock;
+   struct hash_table *ht;
 };
 
 struct mtl_sampler_packed {
@@ -87,6 +111,7 @@ struct kk_device {
    struct vk_device_dispatch_table exposed_dispatch_table;
 
    struct kk_sampler_heap samplers;
+   struct kk_ds_state_cache ds_cache;
    struct kk_query_table occlusion_queries;
 
    /* Track all heaps the user allocated so we can set them all as resident when
@@ -135,6 +160,8 @@ void kk_device_add_buffer_to_residency_set(struct kk_device *dev,
 void kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
                                                 mtl_buffer *buffer);
 void kk_device_make_resources_resident(struct kk_device *dev);
+void kk_ds_state_cache_init(struct kk_device *dev);
+void kk_ds_state_cache_finish(struct kk_device *dev);
 
 /* Required to create a sampler */
 mtl_sampler *kk_sampler_create(struct kk_device *dev,

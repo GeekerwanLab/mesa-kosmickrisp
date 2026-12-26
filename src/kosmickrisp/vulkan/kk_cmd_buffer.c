@@ -433,6 +433,8 @@ cs_end(struct kk_cmd_buffer *cmd)
 void
 kk_cmd_bind_root_to_argument_table(struct kk_cmd_buffer *cmd, uint64_t addr)
 {
+   if (cmd->state.root_addr == addr)
+      return;
    mtl_set_address(cmd->argument_table, addr, 0u);
    cmd->state.root_addr = addr;
 }
