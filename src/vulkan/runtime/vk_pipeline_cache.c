@@ -39,6 +39,11 @@
 #include "c11/threads.h"
 #include "util/disk_cache_os.h"
 #include <stdlib.h>
+#include "util/os_time.h"
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#endif
 
 #define vk_pipeline_cache_log(cache, ...)                                      \
    if (cache->base.client_visible)                                             \
@@ -337,7 +342,7 @@ vk_pipeline_cache_insert_object(struct vk_pipeline_cache *cache,
 {
    assert(object->ops != NULL);
 
-   if (cache->object_cache == NULL)
+   if (!cache->has_object_cache)
       return object;
 
    uint32_t hash = object_key_hash(object);
@@ -396,7 +401,7 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
 
    struct vk_pipeline_cache_object *object = NULL;
 
-   if (cache != NULL && cache->object_cache != NULL) {
+   if (cache != NULL && cache->has_object_cache) {
       vk_pipeline_cache_lock(cache);
       struct set_entry *entry =
          _mesa_set_search_pre_hashed(cache->object_cache, hash, &key);
@@ -410,7 +415,7 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
 
    if (object == NULL) {
       struct disk_cache *disk_cache = get_disk_cache(cache);
-      if (!cache->skip_disk_cache && disk_cache && cache->object_cache) {
+      if (!cache->skip_disk_cache && disk_cache && cache->has_object_cache) {
          cache_key cache_key;
          disk_cache_compute_key(disk_cache, key_data, key_size, cache_key);
 
@@ -740,6 +745,7 @@ vk_pipeline_cache_create(struct vk_device *device,
                                              object_keys_equal);
    }
 
+   cache->has_object_cache = cache->object_cache != NULL;
    if (cache->object_cache && pCreateInfo->initialDataSize > 0) {
       vk_pipeline_cache_load(cache, pCreateInfo->pInitialData,
                              pCreateInfo->initialDataSize);
@@ -818,6 +824,16 @@ vk_common_GetPipelineCacheData(VkDevice _device,
       blob_init_fixed(&blob, NULL, SIZE_MAX);
    }
 
+   if (pData && *pDataSize < sizeof(cache->header) + sizeof(uint32_t)) {
+      if (*pDataSize >= sizeof(cache->header)) {
+         memcpy(pData, &cache->header, sizeof(cache->header));
+         *pDataSize = sizeof(cache->header);
+      } else {
+         *pDataSize = 0;
+      }
+      blob_finish(&blob);
+      return VK_INCOMPLETE;
+   }
    blob_write_bytes(&blob, &cache->header, sizeof(cache->header));
 
    uint32_t count = 0;
@@ -831,6 +847,107 @@ vk_common_GetPipelineCacheData(VkDevice _device,
    vk_pipeline_cache_lock(cache);
 
    VkResult result = VK_SUCCESS;
+   if (use_disk_cache(cache)) {
+      /* A complete opaque marker tells clients which require a non-empty
+       * cache that the actual pipelines live on disk. A short write must
+       * still produce a loadable prefix and must not trigger a save prune. */
+      const size_t required =
+         align64(blob.size + 3 * sizeof(uint32_t) + sizeof(sentinel_key),
+                 VK_PIPELINE_CACHE_BLOB_ALIGN) + sentinel_bytes;
+      if (pData && *pDataSize < required) {
+         vk_pipeline_cache_unlock(cache);
+         blob_overwrite_uint32(&blob, count_offset, 0);
+         *pDataSize = blob.size;
+         blob_finish(&blob);
+         return VK_INCOMPLETE;
+      }
+
+      /* Swap strong references under the per-cache lock, unref outside. */
+      struct set *prune_set = NULL;
+      uint64_t phys_before = 0;
+#ifdef __APPLE__
+      {
+         task_vm_info_data_t vminfo;
+         mach_msg_type_number_t vmcount = TASK_VM_INFO_COUNT;
+         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vminfo, &vmcount) == KERN_SUCCESS)
+            phys_before = (uint64_t)(vminfo.phys_footprint / (1024ULL * 1024ULL));
+      }
+#endif
+      int64_t last_prune_ns = cache->last_prune_ns;
+      int64_t now_ns = os_time_get_nano();
+      bool want_prune = !cache->weak_ref && cache->object_cache != NULL &&
+                        cache->object_cache->entries > 0 &&
+                        ((pData != NULL && (now_ns - last_prune_ns) > 5LL * 1000000000LL) ||
+                         (phys_before > 6500 && cache->object_cache->entries >= 512 &&
+                          (now_ns - last_prune_ns) > 15LL * 1000000000LL));
+      if (want_prune) {
+         struct set *fresh = _mesa_set_create(NULL, object_key_hash, object_keys_equal);
+         if (fresh != NULL) {
+            prune_set = cache->object_cache;
+            cache->object_cache = fresh;
+            cache->last_prune_ns = now_ns;
+         }
+      }
+      vk_pipeline_cache_unlock(cache);
+
+      if (prune_set != NULL) {
+         uint32_t dropped = prune_set->entries;
+         set_foreach(prune_set, entry) {
+            vk_pipeline_cache_object_unref(cache->base.device, (void *)entry->key);
+         }
+         _mesa_set_destroy(prune_set, NULL);
+         uint64_t phys_after = phys_before;
+#ifdef __APPLE__
+         malloc_zone_pressure_relief(NULL, 0);
+         {
+            task_vm_info_data_t vminfo;
+            mach_msg_type_number_t vmcount = TASK_VM_INFO_COUNT;
+            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vminfo, &vmcount) == KERN_SUCCESS)
+               phys_after = (uint64_t)(vminfo.phys_footprint / (1024ULL * 1024ULL));
+         }
+#endif
+         fprintf(stderr,
+                 "[kk-mem] pruned pipeline cache: dropped=%u phys=%llu->%lluMB (pData=%d)\n",
+                 dropped, (unsigned long long)phys_before,
+                 (unsigned long long)phys_after, pData != NULL);
+      } else if (pData != NULL) {
+#ifdef __APPLE__
+         malloc_zone_pressure_relief(NULL, 0);
+#endif
+      }
+
+      blob_write_uint32(&blob, (uint32_t)-1);
+      blob_write_uint32(&blob, (uint32_t)sizeof(sentinel_key));
+      blob_write_uint32(&blob, sentinel_bytes);
+      blob_write_bytes(&blob, sentinel_key, sizeof(sentinel_key));
+      blob_align(&blob, VK_PIPELINE_CACHE_BLOB_ALIGN);
+      intptr_t payload = blob_reserve_bytes(&blob, sentinel_bytes);
+      if (payload >= 0 && blob.data) {
+         static const char label[] = "KK_DISK_CACHE_ACTIVE_V1";
+         memset(blob.data + payload, 0, sentinel_bytes);
+         memcpy(blob.data + payload, label, MIN2(sentinel_bytes, sizeof(label) - 1));
+      }
+
+      static uint32_t fast_pc_logs;
+      static uint32_t fast_pc_data_logs;
+      uint32_t n = p_atomic_inc_return(&fast_pc_logs);
+      uint32_t nd = pData != NULL ? p_atomic_inc_return(&fast_pc_data_logs) : 0u;
+      if (n <= 5u || (pData != NULL && nd <= 20u) || (n % 50u) == 0u) {
+         fprintf(stderr,
+                 "[kk-mem] GetPipelineCacheData fast sentinel #%u (pData=%p data_n=%u in=%zu out=%zu)\n",
+                 n, pData, nd, pData ? *pDataSize : 0, blob.size);
+      }
+      if (blob.out_of_memory) {
+         *pDataSize = 0;
+         blob_finish(&blob);
+         return VK_INCOMPLETE;
+      }
+      blob_overwrite_uint32(&blob, count_offset, 1);
+      *pDataSize = blob.size;
+      blob_finish(&blob);
+      return VK_SUCCESS;
+   }
+
    if (cache->object_cache != NULL) {
       set_foreach(cache->object_cache, entry) {
          struct vk_pipeline_cache_object *object = (void *)entry->key;
@@ -896,7 +1013,7 @@ vk_common_MergePipelineCaches(VkDevice _device,
    assert(dst->base.device == device);
    assert(!dst->weak_ref);
 
-   if (!dst->object_cache)
+   if (!dst->has_object_cache)
       return VK_SUCCESS;
 
    vk_pipeline_cache_lock(dst);
@@ -905,7 +1022,7 @@ vk_common_MergePipelineCaches(VkDevice _device,
       VK_FROM_HANDLE(vk_pipeline_cache, src, pSrcCaches[i]);
       assert(src->base.device == device);
 
-      if (!src->object_cache)
+      if (!src->has_object_cache)
          continue;
 
       assert(src != dst);

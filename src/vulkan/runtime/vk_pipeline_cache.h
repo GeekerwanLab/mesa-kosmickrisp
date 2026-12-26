@@ -163,6 +163,9 @@ struct vk_pipeline_cache {
    simple_mtx_t lock;
 
    struct set *object_cache;
+   /* A prune replaces the set while keeping cache availability constant. */
+   bool has_object_cache;
+   int64_t last_prune_ns;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(vk_pipeline_cache, base, VkPipelineCache,
