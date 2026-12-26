@@ -13,11 +13,20 @@
 
 #include "kosmickrisp/bridge/mtl_format.h"
 
+#include "poly/nir/poly_nir.h"
+
 #include "vk_pipeline_cache.h"
 
 #include "vk_shader.h"
 
 struct kk_cmd_buffer;
+
+/* kk_per_draw_data::point_fill_cull: the rasterizer state the point fill
+ * geometry shader (VK_POLYGON_MODE_POINT) culls triangles with. */
+#define KK_POINT_FILL_CULL_FRONT BITFIELD_BIT(0)
+#define KK_POINT_FILL_CULL_BACK  BITFIELD_BIT(1)
+#define KK_POINT_FILL_FRONT_CCW  BITFIELD_BIT(2)
+#define KK_POINT_FILL_Y_FLIPPED  BITFIELD_BIT(3)
 
 struct kk_tess_info {
    enum tess_primitive_mode mode : 8;
@@ -86,6 +95,11 @@ struct kk_shader_info {
          bool has_ds;
          bool has_depth_write;
          bool has_stencil_test;
+
+         /* Geometry shader layout, copied from the geometry shader when the
+          * pipeline has one (additional_stages_bits has MESA_SHADER_GEOMETRY).
+          */
+         struct poly_gs_info gs;
       } vs;
 
       struct {
@@ -94,8 +108,17 @@ struct kk_shader_info {
          uint8_t tcs_output_patch_size;
          uint8_t tcs_nr_patch_outputs;
 
+         /* Tess eval outputs, when a geometry shader reads them from memory */
+         uint64_t tes_outputs_written;
+
          struct kk_tess_info info;
       } tess;
+
+      struct {
+         /* How poly lowered the geometry shader: output primitive, index
+          * buffer shape and stride. */
+         struct poly_gs_info info;
+      } gs;
 
       struct {
          bool uses_flat_varyings;
@@ -114,6 +137,14 @@ struct kk_pipeline_handles {
          mtl_render_pipeline_state *render;
          /* Vertex, tess ctrl and tess eval at most needed before pre-render. */
          mtl_compute_pipeline_state *pre_render[3];
+         /* The geometry shader, run as compute after pre_render. Its
+          * rasterization half is the render pipeline's vertex function. */
+         mtl_compute_pipeline_state *gs;
+         /* poly's geometry count shader (NULL if the counts are static) and
+          * pre-GS program (transform feedback offsets and query counters),
+          * run between pre_render and gs. */
+         mtl_compute_pipeline_state *gs_count;
+         mtl_compute_pipeline_state *gs_pre;
          mtl_depth_stencil_state *ds_handle;
          uint32_t pre_render_count;
       } gfx;
@@ -131,7 +162,16 @@ struct kk_shader {
 
    struct kk_pipeline_handles pipeline;
    struct kk_shader_info info;
+   /* For MESA_SHADER_GEOMETRY this is the rasterization shader: a vertex
+    * shader that reads what the geometry shader wrote. */
    struct msl_compile_data msl_data[MESA_SHADER_STAGES];
+   /* The geometry shader itself, lowered to compute by poly. Set in geometry
+    * shaders and in vertex shaders of pipelines with a geometry shader. */
+   struct msl_compile_data gs_main;
+   /* Its count shader (code NULL when poly counts statically) and pre-GS
+    * program, set like gs_main. */
+   struct msl_compile_data gs_count;
+   struct msl_compile_data gs_pre;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(kk_shader, vk.base, VkShaderEXT,
@@ -158,6 +198,8 @@ kk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts);
+
+bool kk_nir_remove_undef_textures(nir_shader *nir);
 
 /* KK_WORKAROUND_18 */
 bool kk_nir_add_device_barrier_workaround(nir_shader *nir);

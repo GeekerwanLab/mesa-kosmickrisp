@@ -242,3 +242,38 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
 {
    return kk_GetInstanceProcAddr(instance, pName);
 }
+
+/* With no Vulkan loader the program asks the driver itself for the instance
+ * layers (Mesa's Zink does before it creates its instance), and the driver
+ * has none. Through a loader the loader answers and this is not called. */
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_EnumerateInstanceLayerProperties(uint32_t *pPropertyCount,
+                                    VkLayerProperties *pProperties)
+{
+   *pPropertyCount = 0;
+   return VK_SUCCESS;
+}
+
+/* The two entry points a program that loads the driver itself, with no
+ * Vulkan loader, looks up by name. Wine's win32u does that on iOS (dlsym of
+ * vkGetInstanceProcAddr and vkGetDeviceProcAddr in the library it dlopens),
+ * where there is no loader to go through. Device entry points come from the
+ * device's exposed table, as kk_GetDeviceProcAddr gives them: its command
+ * trampolines record secondary command buffers for vkCmdExecuteCommands. */
+PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vkGetInstanceProcAddr(VkInstance instance, const char *pName);
+
+PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vkGetInstanceProcAddr(VkInstance instance, const char *pName)
+{
+   return vk_icdGetInstanceProcAddr(instance, pName);
+}
+
+PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vkGetDeviceProcAddr(VkDevice device, const char *pName);
+
+PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vkGetDeviceProcAddr(VkDevice device, const char *pName)
+{
+   return kk_GetDeviceProcAddr(device, pName);
+}

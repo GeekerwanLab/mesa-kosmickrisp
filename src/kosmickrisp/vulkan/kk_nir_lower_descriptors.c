@@ -360,12 +360,66 @@ load_resource_deref_desc(nir_builder *b, unsigned num_components,
                           offset_B, ctx);
 }
 
+/* Texel buffers (struct kk_texel_buffer_descriptor): the view's first texel
+ * and its size in texels, from the descriptor. */
+static nir_def *
+load_texel_buffer_offset_size(nir_builder *b, nir_deref_instr *deref,
+                              const struct lower_descriptors_ctx *ctx)
+{
+   return load_resource_deref_desc(
+      b, 2, 32, deref, offsetof(struct kk_texel_buffer_descriptor, offset_el),
+      ctx);
+}
+
+/* A texel index into the view, as an index into the Metal texture: past the
+ * view's first texel, and out of the texture when out of the view, so that
+ * Metal's bounds handling of the texture applies to the view. */
+static nir_def *
+texel_buffer_index(nir_builder *b, nir_def *index, nir_def *offset_size)
+{
+   nir_def *offset = nir_channel(b, offset_size, 0);
+   nir_def *size = nir_channel(b, offset_size, 1);
+   index = nir_u2u32(b, index);
+   return nir_bcsel(b, nir_ult(b, index, size), nir_iadd(b, index, offset),
+                    nir_imm_int(b, UINT32_MAX));
+}
+
+static void
+lower_texel_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
+                         nir_deref_instr *deref,
+                         const struct lower_descriptors_ctx *ctx)
+{
+   nir_def *offset_size = load_texel_buffer_offset_size(b, deref, ctx);
+
+   if (intr->intrinsic == nir_intrinsic_image_deref_size) {
+      nir_def *size = nir_u2uN(b, nir_channel(b, offset_size, 1),
+                               intr->def.bit_size);
+      nir_def *res = nir_pad_vector_imm_int(b, size, 0,
+                                            intr->def.num_components);
+      nir_def_replace(&intr->def, res);
+      return;
+   }
+
+   nir_def *coord = intr->src[1].ssa;
+   nir_def *x = nir_u2uN(
+      b, texel_buffer_index(b, nir_channel(b, coord, 0), offset_size),
+      coord->bit_size);
+   nir_src_rewrite(&intr->src[1], nir_vector_insert_imm(b, coord, x, 0));
+}
+
 static bool
 lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
                    const struct lower_descriptors_ctx *ctx)
 {
    b->cursor = nir_before_instr(&intr->instr);
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+
+   if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF) {
+      lower_texel_buffer_image(b, intr, deref, ctx);
+      if (intr->intrinsic == nir_intrinsic_image_deref_size)
+         return true;
+      b->cursor = nir_before_instr(&intr->instr);
+   }
 
    /* Reads and queries use the texture descriptor; writes and atomics PBE. */
    unsigned offs =
@@ -468,6 +522,91 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    }
 }
 
+/* Whether a texture, sampler or storage image deref is SPIR-V's OpUndef: a
+ * cast of an undef, not a chain from a descriptor variable. In Vulkan's SPIR-V
+ * an image or sampler has no other origin (none goes through OpPhi or
+ * OpSelect, none is a null constant). */
+static bool
+deref_is_undef(nir_deref_instr *deref)
+{
+   while (deref->deref_type != nir_deref_type_var) {
+      if (deref->deref_type == nir_deref_type_cast &&
+          nir_def_instr_type(deref->parent.ssa) == nir_instr_type_undef)
+         return true;
+      deref = nir_deref_instr_parent(deref);
+      if (deref == NULL)
+         return false;
+   }
+   return false;
+}
+
+static bool
+remove_undef_texture(nir_builder *b, nir_tex_instr *tex)
+{
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      if (tex->src[i].src_type != nir_tex_src_texture_deref &&
+          tex->src[i].src_type != nir_tex_src_sampler_deref)
+         continue;
+      nir_deref_instr *deref = nir_src_as_deref(tex->src[i].src);
+      if (deref != NULL && deref_is_undef(deref)) {
+         b->cursor = nir_before_instr(&tex->instr);
+         nir_def_replace(&tex->def, nir_undef(b, tex->def.num_components,
+                                              tex->def.bit_size));
+         return true;
+      }
+   }
+   return false;
+}
+
+/* An image_deref_* intrinsic (each has an image dimension, and its image
+ * deref as its first source) on an undefined image: a load, query or atomic
+ * gets an undefined result, a store goes. */
+static bool
+remove_undef_image_access(nir_builder *b, nir_intrinsic_instr *intrin)
+{
+   if (!nir_intrinsic_has_image_dim(intrin))
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+   if (deref == NULL || !deref_is_undef(deref))
+      return false;
+   if (nir_intrinsic_infos[intrin->intrinsic].has_dest) {
+      b->cursor = nir_before_instr(&intrin->instr);
+      nir_def_replace(&intrin->def, nir_undef(b, intrin->def.num_components,
+                                              intrin->def.bit_size));
+   } else {
+      nir_instr_remove(&intrin->instr);
+   }
+   return true;
+}
+
+static bool
+remove_undef_image_use(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   switch (instr->type) {
+   case nir_instr_type_tex:
+      return remove_undef_texture(b, nir_instr_as_tex(instr));
+   case nir_instr_type_intrinsic:
+      return remove_undef_image_access(b, nir_instr_as_intrinsic(instr));
+   default:
+      return false;
+   }
+}
+
+/* Sampling, reading, writing or querying an undefined image, or sampling with
+ * an undefined sampler, has an undefined result: the instruction goes, before
+ * anything looks for its descriptor or variable. Left in, the runtime's
+ * descriptor heap lowering takes the undefined image for a heap pointer at
+ * offset 0 and lower_tex then aborts on the sampler deref beside it, and
+ * nir_shader_gather_info (a storage image read) and the heap lowering (a
+ * write or a size query) dereference the image's missing variable.
+ */
+bool
+kk_nir_remove_undef_textures(nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir, remove_undef_image_use,
+                                       nir_metadata_control_flow, NULL);
+}
+
 static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex,
           const struct lower_descriptors_ctx *ctx)
@@ -545,6 +684,29 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
 
       nir_def_replace(&tex->def, border);
       return true;
+   }
+
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
+      nir_def *offset_size = load_texel_buffer_offset_size(
+         b, nir_src_as_deref(nir_src_for_ssa(texture)), ctx);
+
+      if (tex->op == nir_texop_txs) {
+         nir_def *size = nir_u2uN(b, nir_channel(b, offset_size, 1),
+                                  tex->def.bit_size);
+         nir_def_replace(&tex->def, nir_pad_vector_imm_int(
+                                       b, size, 0, tex->def.num_components));
+         return true;
+      }
+
+      int coord_index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      if (coord_index >= 0) {
+         nir_def *coord = tex->src[coord_index].src.ssa;
+         nir_def *x = nir_u2uN(
+            b, texel_buffer_index(b, nir_channel(b, coord, 0), offset_size),
+            coord->bit_size);
+         nir_src_rewrite(&tex->src[coord_index].src,
+                         nir_vector_insert_imm(b, coord, x, 0));
+      }
    }
 
    {
@@ -823,6 +985,31 @@ lower_poly(struct nir_builder *b, nir_intrinsic_instr *intrin, void *data)
       return lower_sysval_to_per_draw(b, intrin, tess_params);
    case nir_intrinsic_load_index_size_poly:
       return lower_sysval_to_per_draw(b, intrin, index_size);
+   case nir_intrinsic_load_geometry_param_buffer_poly:
+      return lower_sysval_to_per_draw(b, intrin, geometry_params);
+   case nir_intrinsic_load_provoking_last:
+      return lower_sysval_to_per_draw(b, intrin, provoking_last);
+   case nir_intrinsic_load_rasterization_stream:
+      return lower_sysval_to_per_draw(b, intrin, rasterization_stream);
+   case nir_intrinsic_load_ro_sink_address_poly:
+      return lower_sysval_to_per_draw(b, intrin, zero_page);
+   case nir_intrinsic_load_stat_query_address_poly:
+      /* Pipeline statistics queries are not exposed: the counters poly's
+       * pre-GS program keeps go to the scratch page. */
+      return lower_sysval_to_per_draw(b, intrin, scratch_page);
+   case nir_intrinsic_ro_to_rw_poly: {
+      /* poly reads through the zero page and writes through this; redirect
+       * those writes to the scratch page. */
+      b->cursor = nir_before_instr(&intrin->instr);
+      nir_def *zero_page = load_per_draw(b, 1, 64,
+                                         nir_imm_int(b, kk_per_draw_offset(zero_page)), 4);
+      nir_def *scratch = load_per_draw(b, 1, 64,
+                                       nir_imm_int(b, kk_per_draw_offset(scratch_page)), 4);
+      nir_def *ptr = intrin->src[0].ssa;
+      nir_def_replace(&intrin->def,
+                      nir_bcsel(b, nir_ieq(b, ptr, zero_page), scratch, ptr));
+      return true;
+   }
    case nir_intrinsic_load_first_vertex:
       /* Lower only compute shaders */
       if (*(bool *)data) {

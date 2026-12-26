@@ -52,7 +52,13 @@ struct kk_env_settings {
    bool experimental_enabled;
    bool gpu_capture_enabled;
    const char *gpu_capture_dir;
+   /* MESA_KK_GPU_CAPTURE_FRAME: capture only this present (counted from 1),
+    * not the device's whole life; 0 for the whole life. */
+   uint32_t gpu_capture_frame;
    uint64_t disabled_workarounds;
+   /* KK_WORKAROUND_6 for every stage but fragment shaders, whatever
+    * disabled_workarounds says: iOS 27 still needs it there */
+   bool vertex_compute_workaround_6;
 };
 
 struct kk_physical_device {
@@ -73,6 +79,9 @@ struct kk_physical_device {
 
    // Emulated binary sync type
    struct vk_sync_binary_type sync_binary_type;
+   /* madeira-bcd: kk_sync_type with opaque fd import/export
+    * (MADEIRA_KK_OPAQUE_FD=1, kk_opaque_fd.h) */
+   struct vk_sync_type sync_timeline_type;
    const struct vk_sync_type *sync_types[3];
 
    struct kk_queue_family queue_families[3];

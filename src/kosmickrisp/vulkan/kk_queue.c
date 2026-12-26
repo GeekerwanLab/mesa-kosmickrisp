@@ -6,6 +6,10 @@
  */
 
 #include "kk_queue.h"
+
+#include <stdio.h>
+#include <time.h>
+#include "util/u_debug.h"
 #include "kk_buffer.h"
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
@@ -17,6 +21,9 @@
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 
 #include "vk_cmd_queue.h"
+
+/* madeira-bcd: src/vulkan/wsi/wsi_common_metal_vti.m (in the same library) */
+bool wsi_metal_vti_is_stand_in(void *drawable);
 
 struct kk_commit_data {
    struct kk_queue *queue;
@@ -43,6 +50,14 @@ kk_queue_release_cmd_buffer_locked(struct kk_queue *queue,
 static void
 check_device_lost(struct kk_device *dev, struct mtl_feedback_data *data)
 {
+   static unsigned traced;
+   if (traced < 40 || data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
+      traced++;
+      fprintf(stderr, "[kk-queue] commit done error=%d gpu=%.3f ms %s\n", (int)data->error,
+              (data->gpu_end - data->gpu_start) * 1000.0,
+              data->error_message ? data->error_message : "");
+      fflush(stderr);
+   }
    if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
       vk_device_set_lost(
          &dev->vk, "Command queue error: %s, with message \"%s\"",
@@ -172,6 +187,42 @@ unlock:
    return result;
 }
 
+/* MESA_KK_GPU_CAPTURE_FRAME=N: capture the work of one frame, from the
+ * submit after present N-1 to present N, into
+ * MESA_KK_GPU_CAPTURE_DIRECTORY (the current directory when unset), as
+ * DXMT's DXMT_CAPTURE_FRAME does. A whole-life capture of a game is too large
+ * to keep. Metal allows it only in a process started with
+ * MTL_CAPTURE_ENABLED=1. */
+static void
+kk_queue_capture_frame(struct kk_queue *queue, bool presented)
+{
+   struct kk_device *dev = kk_queue_device(queue);
+   struct kk_physical_device *pdev = kk_device_physical(dev);
+   uint32_t frame = pdev->settings.gpu_capture_frame;
+
+   if (!frame)
+      return;
+   if (presented)
+      queue->presents++;
+   if (!queue->capturing && queue->presents == frame - 1u && !presented) {
+      const char *dir = debug_get_option("MESA_KK_GPU_CAPTURE_DIRECTORY", ".");
+      char path[1024];
+      snprintf(path, sizeof(path), "%s/kk-frame%u-%ld.gputrace", dir, frame,
+               (long)time(NULL));
+      queue->capturing = mtl_start_gpu_capture_to(dev->mtl_handle, path);
+      if (queue->capturing)
+         fprintf(stderr, "[kk] frame %u: A new capture will be saved to %s\n", frame, path);
+      else
+         fprintf(stderr, "[kk] frame %u: capture refused (%s)\n", frame, path);
+      fflush(stderr);
+   } else if (queue->capturing && queue->presents == frame) {
+      mtl_stop_gpu_capture();
+      queue->capturing = false;
+      fprintf(stderr, "[kk] frame %u: capture ended\n", frame);
+      fflush(stderr);
+   }
+}
+
 static VkResult
 kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -180,6 +231,8 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    if (vk_queue_is_lost(&queue->vk))
       return VK_ERROR_DEVICE_LOST;
+
+   kk_queue_capture_frame(queue, false);
 
    for (struct vk_sync_wait *wait = submit->waits,
                             *end = submit->waits + submit->wait_count;
@@ -198,7 +251,14 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       struct kk_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
 
-      if (cmd_buffer->drawable) {
+      /* madeira-bcd: a stand-in of the WSI's Apple frame interpolation
+       * (wsi_common_metal_vti.m) is a texture of its own, not a drawable: no
+       * drawable to wait for or to signal; the module orders its reads with an
+       * event after this submit. */
+      const bool stand_in = cmd_buffer->drawable &&
+                            wsi_metal_vti_is_stand_in(cmd_buffer->drawable);
+
+      if (cmd_buffer->drawable && !stand_in) {
          mtl_command_queue_wait_for_drawable(queue->mtl_handle,
                                              cmd_buffer->drawable);
       }
@@ -216,10 +276,12 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       cmd_buffer->submitted = true;
 
       if (cmd_buffer->drawable) {
-         mtl_command_queue_signal_drawable(queue->mtl_handle,
-                                           cmd_buffer->drawable);
+         if (!stand_in)
+            mtl_command_queue_signal_drawable(queue->mtl_handle,
+                                              cmd_buffer->drawable);
          mtl_release(cmd_buffer->drawable);
          cmd_buffer->drawable = NULL;
+         kk_queue_capture_frame(queue, true);
       }
    }
 

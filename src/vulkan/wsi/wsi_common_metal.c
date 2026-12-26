@@ -15,10 +15,29 @@
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
 #include "wsi_common_metal_layer.h"
+#include "wsi_common_metal_vti.h"
 
 #include "vulkan/vulkan_core.h"
 
 #include <assert.h>
+#include <stdio.h>
+#include <stdatomic.h>
+
+/* Bounded tracing of presents: what reaches the screen and what waits for
+ * it. The first KK_WSI_TRACE events of each kind go to stderr. */
+#define KK_WSI_TRACE 40
+static atomic_uint kk_wsi_trace_n[4];
+#define kk_wsi_trace(kind, ...)                                               \
+   do {                                                                       \
+      if (atomic_fetch_add(&kk_wsi_trace_n[kind], 1) < KK_WSI_TRACE) {        \
+         fprintf(stderr, "[kk-wsi] " __VA_ARGS__);                            \
+         fflush(stderr);                                                      \
+      }                                                                       \
+   } while (0)
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 struct wsi_metal {
    struct wsi_interface base;
@@ -40,7 +59,11 @@ wsi_metal_surface_get_support(VkIcdSurfaceBase *surface,
 }
 
 static const VkPresentModeKHR present_modes[] = {
+#if !TARGET_OS_IPHONE
+   /* CAMetalLayer.displaySyncEnabled, which turns vsync off, is macOS only:
+    * an iOS layer always presents at the display's refresh. */
    VK_PRESENT_MODE_IMMEDIATE_KHR,
+#endif
    VK_PRESENT_MODE_FIFO_KHR,
 };
 
@@ -101,7 +124,7 @@ wsi_metal_surface_get_capabilities(VkIcdSurfaceBase *surface,
    VkSurfaceCapabilitiesPresentWait2KHR *pwait2 =
       vk_find_struct(caps->pNext, SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR);
    if (pwait2)
-      pwait2->presentWait2Supported = VK_TRUE;
+      pwait2->presentWait2Supported = pdevice->supported_extensions.KHR_present_wait2;
 
    return VK_SUCCESS;
 }
@@ -366,6 +389,11 @@ struct wsi_metal_swapchain {
    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
    bool opaque_composition;
 
+   /* madeira-bcd: Apple frame interpolation (MADEIRA_VT_INTERP): the game's
+    * images go into stand-ins of wsi_common_metal_vti.m, whose worker alone
+    * takes the layer's drawables. */
+   bool vti;
+
    struct wsi_metal_image images[0];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
@@ -604,7 +632,19 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
 
    while (1) {
       /* Try to acquire an drawable. Unfortunately we might block for up to 1 second. */
-      CAMetalDrawable *drawable = wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
+      CAMetalDrawable *drawable = NULL;
+      int vti_status = 0;
+      if (chain->vti) {
+         /* madeira-bcd: a stand-in of the interpolation module (it waits up to a
+          * second for one, as nextDrawable does); 0: a drawable as before */
+         void *mtl4_queue = chain->base.wsi->metal.get_mtl4_command_queue ?
+            chain->base.wsi->metal.get_mtl4_command_queue(chain->base.device) : NULL;
+         drawable = wsi_metal_vti_acquire(mtl4_queue, chain->surface->pLayer,
+                                          chain->extent.width, chain->extent.height,
+                                          &vti_status);
+      }
+      if (!drawable && vti_status == 0)
+         drawable = wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
       if (drawable) {
          uint32_t i = (chain->current_image_index++) % chain->base.image_count;
          struct wsi_metal_image *image = &chain->images[i];
@@ -653,6 +693,7 @@ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
       }
 
       if (image->drawable) {
+         wsi_metal_vti_unpresented(image->drawable);   /* madeira-bcd: a stand-in goes back to its ring */
          wsi_metal_release_drawable(image->drawable);
          image->drawable = NULL;
       }
@@ -675,6 +716,7 @@ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id)
 {
    struct wsi_metal_present_info *present_info = present_info_ptr;
 
+   kk_wsi_trace(0, "presented id=%llu\n", (unsigned long long)present_id);
    mtx_lock(&present_info->mutex);
    if (present_id > present_info->present_id) {
       present_info->present_id = present_id;
@@ -698,11 +740,19 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
 
    struct wsi_metal_image *image = &chain->images[image_index];
 
+   /* madeira-bcd: a stand-in of the interpolation module is presented by its
+    * worker from a drawable of the layer; the present-wait handler goes with it. */
+   const bool vti_stand_in = !wsi_chain->wsi->sw && wsi_metal_vti_is_stand_in(image->drawable);
+   bool vti_wait = false;
+
    if (present_id && wsi_chain->present_wait_enabled) {
       wsi_metal_retain_present_info(chain->present_info);
-      wsi_metal_layer_add_presented_handler(
-         image->drawable, wsi_metal_present_complete, chain->present_info,
-         present_id);
+      if (vti_stand_in)
+         vti_wait = true;
+      else
+         wsi_metal_layer_add_presented_handler(
+            image->drawable, wsi_metal_present_complete, chain->present_info,
+            present_id);
    }
 
    if (wsi_chain->wsi->sw) {
@@ -713,12 +763,38 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
          image->base.row_pitches[0]);
    } else {
       /* Blit is already recorded, just present now */
-      wsi_metal_layer_present(&image->drawable);
+      if (vti_stand_in) {
+         /* madeira-bcd: the worker presents the frame (after the pictures it
+          * makes); it took a reference of its own. */
+         void *mtl4_queue = chain->base.wsi->metal.get_mtl4_command_queue ?
+            chain->base.wsi->metal.get_mtl4_command_queue(chain->base.device) : NULL;
+         wsi_metal_vti_present(mtl4_queue, image->drawable,
+                               vti_wait ? wsi_metal_present_complete : NULL,
+                               chain->present_info, present_id);
+         wsi_metal_release_drawable(image->drawable);
+         image->drawable = NULL;
+      } else {
+         wsi_metal_layer_present(&image->drawable);
+      }
    }
 
    uint32_t width = 0u, height = 0u;
    wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
+#if TARGET_OS_IPHONE
+   /* On iOS the layer belongs to the app that embeds the driver, and it
+    * scales the drawable (drawableSize is the swap chain's extent) to its
+    * bounds, as CAMetalLayer's contentsGravity says. A swap chain of another
+    * size is presented whole, so it is not suboptimal. Reporting it so made
+    * a caller whose window is smaller than the screen (Wine's surface
+    * reports the window's client size) recreate its swap chain after every
+    * present: The Witcher 3 under DXVK presented two frames and stopped. */
+   bool is_optimal = true;
+#else
    bool is_optimal = (width == chain->extent.width && height == chain->extent.height);
+#endif
+   kk_wsi_trace(1, "present image=%u id=%llu wait=%d layer=%ux%u chain=%ux%u\n", image_index,
+                (unsigned long long)present_id, present_id && wsi_chain->present_wait_enabled,
+                width, height, chain->extent.width, chain->extent.height);
    return is_optimal ? VK_SUCCESS : VK_SUBOPTIMAL_KHR;
 }
 
@@ -738,10 +814,24 @@ wsi_metal_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
 
    /* Need to observe that the swapchain semaphore has been unsignalled,
     * as this is guaranteed when a present is complete. */
+   kk_wsi_trace(2, "wait_for_present id=%llu timeout=%llu\n", (unsigned long long)waitValue,
+                (unsigned long long)timeout);
    VkResult result = wsi_swapchain_wait_for_present_semaphore(
       &chain->base, waitValue, timeout);
+   kk_wsi_trace(2, "wait_for_present id=%llu semaphore -> %d\n", (unsigned long long)waitValue, result);
    if (result != VK_SUCCESS)
       return result;
+
+   /* The presented handler is the only sign a drawable reached the display,
+    * and Core Animation does not call it for every drawable (one it drops,
+    * or one presented to a layer that is not composited). Once the GPU work
+    * is done (the semaphore above), wait for it at most a few frames, so a
+    * missed handler cannot hold a caller that waits with no timeout (DXVK's
+    * frame thread, and a swapchain recreation behind it) for good. */
+   const uint64_t handler_grace_ns = 100000000ull;
+   bool grace = timeout > handler_grace_ns;
+   if (grace)
+      abs_timeout = os_time_get_absolute_timeout(handler_grace_ns);
 
    timespec_from_nsec(&abs_timespec, abs_timeout);
 
@@ -751,7 +841,10 @@ wsi_metal_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
                                           &present_info->mutex,
                                           &abs_timespec);
       if (ret == thrd_timedout) {
-         result = VK_TIMEOUT;
+         if (grace)
+            kk_wsi_trace(3, "no presented handler for id=%llu after the GPU finished; "
+                            "treating it as presented\n", (unsigned long long)waitValue);
+         result = grace ? VK_SUCCESS : VK_TIMEOUT;
          break;
       }
       if (ret != thrd_success) {
@@ -761,6 +854,7 @@ wsi_metal_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
    }
 
    mtx_unlock(&present_info->mutex);
+   kk_wsi_trace(2, "wait_for_present id=%llu -> %d\n", (unsigned long long)waitValue, result);
    return result;
 }
 
@@ -848,6 +942,7 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
    for (uint32_t i = 0; i < chain->base.image_count; i++) {
       struct wsi_metal_image *image = &chain->images[i];
       if (image->drawable) {
+         wsi_metal_vti_unpresented(image->drawable);   /* madeira-bcd: a stand-in goes back to its ring */
          wsi_metal_release_drawable(image->drawable);
          image->drawable = NULL;
       }
@@ -899,8 +994,18 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     * be blitting to the drawable, which means rendering, we can
     * set the framebuffer only usage.
     */
+#if TARGET_OS_IPHONE
+   /* On iOS an opaque layer presents fine through Metal 4, and a layer that
+    * is not opaque is always composited: the display cannot scan it out
+    * directly (Metal HUD: "Composited" rather than "Direct"), which costs a
+    * compositor pass and a frame of latency on every present. */
+   const bool layer_opaque = opaque_composition;
+#else
    const bool layer_opaque = opaque_composition && wsi_device->sw;
-   const bool framebuffer_only = !wsi_device->sw;
+#endif
+   /* madeira-bcd: with Apple frame interpolation asked for (MADEIRA_VT_INTERP),
+    * the drawables are read back for it (wsi_common_metal_vti.m). */
+   const bool framebuffer_only = !wsi_device->sw && !wsi_metal_vti_wanted();
 
    VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
       pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
@@ -950,6 +1055,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    chain->surface = metal_surface;
    chain->current_image_index = 0;
    chain->opaque_composition = opaque_composition;
+   chain->vti = !wsi_device->sw && wsi_metal_vti_wanted();   /* madeira-bcd: MADEIRA_VT_INTERP (framebufferOnly is off then too) */
 
    chain->present_info = wsi_metal_create_present_info();
    if (chain->present_info == NULL) {

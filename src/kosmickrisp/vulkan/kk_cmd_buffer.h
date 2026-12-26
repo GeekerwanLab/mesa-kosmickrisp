@@ -87,6 +87,26 @@ struct kk_per_draw_data {
 
    uint64_t base_vertex_addr;
    uint64_t base_instance_addr;
+
+   /* Address of the geometry param buffer if a geometry shader is used, else
+    * 0 */
+   uint64_t geometry_params;
+
+   /* 1 if the last vertex of a primitive is its provoking vertex. The
+    * geometry shader's input assembly orders strip vertices by it. */
+   uint32_t provoking_last;
+
+   /* KK_POINT_FILL_* bits, for VK_POLYGON_MODE_POINT emulation */
+   uint32_t point_fill_cull;
+
+   /* The vertex stream rasterized when a geometry shader writes several */
+   uint32_t rasterization_stream;
+   uint32_t pad;
+
+   /* kk_device::zero_page_addr and scratch_page_addr, for poly's sink
+    * addresses in geometry and transform feedback emulation */
+   uint64_t zero_page;
+   uint64_t scratch_page;
 };
 
 struct kk_attachment {
@@ -172,6 +192,20 @@ struct kk_graphics_state {
       struct kk_addr_range addr_range[KK_MAX_VBUFS];
    } vb;
 
+   /* Transform feedback state */
+   struct {
+      /* Bound buffers */
+      struct kk_addr_range buffers[4];
+      /* Between vkCmdBeginTransformFeedbackEXT and vkCmdEndTransformFeedbackEXT */
+      bool enabled;
+      /* Four uint32 byte offsets into the buffers, allocated once per command
+       * buffer and carried through counter buffers across Begin/End. */
+      uint64_t offsets;
+      /* Report address of the active VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT
+       * query of each stream, or 0 */
+      uint64_t query[4];
+   } xfb;
+
    /* Tessellation state */
    struct {
       /* Grid buffer for when the draw is indirect */
@@ -232,6 +266,11 @@ struct kk_cmd_buffer {
    } metal;
    /* Pending timestamp resolves (struct kk_ts_resolve), flushed at cs_end. */
    struct util_dynarray ts_resolves;
+   /* Playport: the fence those resolves update when folded into the command
+    * buffer, made at the first, and whether a resolve updated it since the
+    * last compute encoder waited for it (cs_get_compute). */
+   mtl_fence *ts_fence;
+   bool ts_fence_pending;
    /* Timestamps already sampled by the current render encoder. (struct
     * kk_ts_stage_entry). */
    struct util_dynarray ts_stage_map;
@@ -351,7 +390,11 @@ bool kk_attachment_do_renderpass_resolve(const struct kk_attachment *attachment,
 
 enum kk_grid_mode {
    KK_GRID_DIRECT = 0u,
+   /* addr holds threadgroups per grid (MTLDispatchThreadgroupsIndirectArguments) */
    KK_GRID_INDIRECT,
+   /* addr holds threads per grid, then threads per threadgroup
+    * (MTLDispatchThreadsIndirectArguments): poly's "indirect local" grids */
+   KK_GRID_INDIRECT_THREADS,
 };
 struct kk_grid {
    enum kk_grid_mode mode;
@@ -391,10 +434,19 @@ kk_grid_indirect(uint64_t addr)
    };
 }
 
+static struct kk_grid
+kk_grid_indirect_threads(uint64_t addr)
+{
+   return (struct kk_grid){
+      .mode = KK_GRID_INDIRECT_THREADS,
+      .addr = addr,
+   };
+}
+
 static bool
 kk_grid_is_indirect(struct kk_grid grid)
 {
-   return grid.mode == KK_GRID_INDIRECT;
+   return grid.mode != KK_GRID_DIRECT;
 }
 
 void kk_dispatch_precomp(struct kk_cmd_buffer *cmd, struct kk_grid grid,

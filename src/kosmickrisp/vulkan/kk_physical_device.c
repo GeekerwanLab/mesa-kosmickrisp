@@ -7,6 +7,8 @@
 
 #include "kk_physical_device.h"
 
+#include "kk_opaque_fd.h"
+
 #include "kk_debug.h"
 #include "kk_entrypoints.h"
 #include "kk_image.h"
@@ -19,6 +21,7 @@
 #include "kosmickrisp/bridge/ns_process_info.h"
 #include "kosmickrisp/compiler/nir_to_msl.h"
 
+#include "util/detect_os.h"
 #include "util/disk_cache.h"
 #include "util/mesa-blake3.h"
 #include "git_sha1.h"
@@ -28,6 +31,24 @@
 #include "vk_device.h"
 #include "vk_drm_syncobj.h"
 #include "vk_shader_module.h"
+
+#include <string.h>
+
+#if DETECT_OS_APPLE
+#include <TargetConditionals.h>
+#endif
+
+/* No present wait on iOS. DXVK and vkd3d-proton use it, when it is there,
+ * to hold the game until its previous frame is on the screen (the Metal
+ * drawable's presented handler); without it they hold the game until that
+ * frame's GPU work is done, as DXMT does. A game with a frame latency of one
+ * (Hollow Knight) could then queue no frame behind the one waiting for the
+ * display, and at 120 Hz about 1 % of its frames missed their refresh. */
+#if DETECT_OS_APPLE && TARGET_OS_IPHONE
+#define KK_PRESENT_WAIT false
+#else
+#define KK_PRESENT_WAIT true
+#endif
 
 static uint32_t
 kk_get_vk_version()
@@ -45,6 +66,13 @@ kk_get_device_extensions(const struct kk_instance *instance,
                          const struct kk_physical_device *pdev,
                          struct vk_device_extension_table *ext)
 {
+   /* Custom border colours are experimental, except for Zink: OpenGL's
+    * GL_CLAMP_TO_BORDER needs them, and they read back right there.
+    */
+   const char *engine = instance->vk.app_info.engine_name;
+   const bool custom_border = KK_EXPERIMENTAL(CUSTOM_BORDER) ||
+                              (engine && !strcmp(engine, "mesa zink"));
+
    *ext = (struct vk_device_extension_table){
       /* Vulkan 1.1 */
       .KHR_16bit_storage = true,
@@ -117,6 +145,7 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_texel_buffer_alignment = true,
       .EXT_texture_compression_astc_hdr = true,
       .EXT_tooling_info = true,
+      .EXT_transform_feedback = true,
       .EXT_ycbcr_2plane_444_formats = true,
 
       /* Vulkan 1.4 */
@@ -151,8 +180,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
 #ifdef KK_USE_WSI_PLATFORM
       .KHR_present_id = true,
       .KHR_present_id2 = true,
-      .KHR_present_wait = true,
-      .KHR_present_wait2 = true,
+      .KHR_present_wait = KK_PRESENT_WAIT,
+      .KHR_present_wait2 = KK_PRESENT_WAIT,
 #endif
       .KHR_robustness2 = true,
       .KHR_shader_fma = true,
@@ -171,10 +200,10 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .EXT_attachment_feedback_loop_layout = true,
       .EXT_attachment_feedback_loop_dynamic_state = true,
       .EXT_blend_operation_advanced = true,
-      .EXT_border_color_swizzle = KK_EXPERIMENTAL(CUSTOM_BORDER),
+      .EXT_border_color_swizzle = custom_border,
       .EXT_calibrated_timestamps = true,
       .EXT_conditional_rendering = true,
-      .EXT_custom_border_color = KK_EXPERIMENTAL(CUSTOM_BORDER),
+      .EXT_custom_border_color = custom_border,
       .EXT_custom_resolve = true,
       .EXT_debug_marker = true,
       .EXT_depth_clip_control = true,
@@ -211,6 +240,8 @@ kk_get_device_extensions(const struct kk_instance *instance,
       .GOOGLE_user_type = true,
       .KHR_external_fence_fd = true,
       .KHR_external_semaphore_fd = true,
+      /* madeira-bcd: in-process opaque fds (kk_opaque_fd.h) */
+      .KHR_external_memory_fd = kk_opaque_fd_enabled(),
 
       .AMD_shader_image_load_store_lod = true,
       .AMD_buffer_marker = true,
@@ -233,6 +264,10 @@ kk_get_device_features(
       .dualSrcBlend = true,
       .fragmentStoresAndAtomics = true,
       .fullDrawIndexUint32 = true,
+      .fillModeNonSolid = true,
+      .geometryShader = true,
+      .geometryStreams = true,
+      .transformFeedback = true,
       .imageCubeArray = true,
       .independentBlend = true,
       .inheritedQueries = true,
@@ -384,10 +419,10 @@ kk_get_device_features(
       .presentId2 = true,
 
       /* VK_KHR_present_wait */
-      .presentWait = true,
+      .presentWait = KK_PRESENT_WAIT,
 
       /* VK_KHR_present_wait2 */
-      .presentWait2 = true,
+      .presentWait2 = KK_PRESENT_WAIT,
 #endif
 
       /* VK_KHR_robustness2 */
@@ -769,9 +804,9 @@ kk_get_device_properties(
       .integerDotProduct4x8BitPackedSignedAccelerated = false,
       .integerDotProduct4x8BitPackedMixedSignednessAccelerated = false,
       .storageTexelBufferOffsetAlignmentBytes = KK_MIN_TEXEL_BUFFER_ALIGNMENT,
-      .storageTexelBufferOffsetSingleTexelAlignment = false,
+      .storageTexelBufferOffsetSingleTexelAlignment = true,
       .uniformTexelBufferOffsetAlignmentBytes = KK_MIN_TEXEL_BUFFER_ALIGNMENT,
-      .uniformTexelBufferOffsetSingleTexelAlignment = false,
+      .uniformTexelBufferOffsetSingleTexelAlignment = true,
       .maxBufferSize = pdev->info.max_buffer_size,
 
       /* VK_KHR_push_descriptor */
@@ -977,12 +1012,33 @@ kk_physical_device_init_pipeline_cache(struct kk_physical_device *pdev)
    _mesa_blake3_update(&blake3_ctx, instance->driver_build_sha,
                        sizeof(instance->driver_build_sha));
 
+   /* The MSL also depends on the GPU, the language version, the workarounds
+    * and forced robustness. */
+   _mesa_blake3_update(&blake3_ctx, &pdev->info.gpu_apple_family,
+                       sizeof(pdev->info.gpu_apple_family));
+   _mesa_blake3_update(&blake3_ctx, &pdev->info.msl_version,
+                       sizeof(pdev->info.msl_version));
+   _mesa_blake3_update(&blake3_ctx, &pdev->settings.disabled_workarounds,
+                       sizeof(pdev->settings.disabled_workarounds));
+   _mesa_blake3_update(&blake3_ctx, &pdev->settings.vertex_compute_workaround_6,
+                       sizeof(pdev->settings.vertex_compute_workaround_6));
+   const uint64_t compiler_flags =
+      kk_mesa_debug_flags & KK_DEBUG_FORCE_ROBUSTNESS;
+   _mesa_blake3_update(&blake3_ctx, &compiler_flags, sizeof(compiler_flags));
+
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
    STATIC_ASSERT(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
    memcpy(pdev->vk.properties.pipelineCacheUUID, blake3, VK_UUID_SIZE);
    memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
+
+#ifdef ENABLE_SHADER_CACHE
+   /* The directory, size limit and eviction are Mesa's (MESA_SHADER_CACHE_*). */
+   char driver_id[BLAKE3_HEX_LEN];
+   _mesa_blake3_format(driver_id, blake3);
+   pdev->vk.disk_cache = disk_cache_create("kosmickrisp", driver_id, 0);
+#endif
 }
 
 static void
@@ -1092,6 +1148,10 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
 
    settings->gpu_capture_enabled =
       debug_get_bool_option("MESA_KK_GPU_CAPTURE", false);
+   settings->gpu_capture_frame =
+      debug_get_num_option("MESA_KK_GPU_CAPTURE_FRAME", 0);
+   if (settings->gpu_capture_frame)
+      settings->gpu_capture_enabled = true;
 
    const char *list = debug_get_option("MESA_KK_DISABLE_WORKAROUNDS", "");
    const char *all_workarounds = "all";
@@ -1107,7 +1167,17 @@ kk_parse_environment_options(struct kk_physical_device *pdev)
    }
 
    /* Workarounds resolved on macOS 27 */
-   if (ns_is_os_version_at_least(27, 0, 0)) {
+   if (ns_is_os_version_at_least(27, 0, 0) ) {
+#if DETECT_OS_APPLE && TARGET_OS_IPHONE
+      /* Not workaround 6 outside fragment shaders on iOS 27 (A19 Pro):
+       * without coherent device accesses in its compute and vertex shaders,
+       * a Unity 6 scene whose indirect draws compute shaders set up loses
+       * most of its objects and puts the rest in the wrong places (compute
+       * alone is not enough). Fragment shaders too cost a GPU-bound DXVK
+       * title over twice its GPU time, so not those. */
+      settings->vertex_compute_workaround_6 =
+         !(settings->disabled_workarounds & BITFIELD64_BIT(6));
+#endif
       /* 1-6 */
       settings->disabled_workarounds |= BITFIELD64_MASK(7);
 
@@ -1210,9 +1280,23 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    };
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
-   pdev->sync_binary_type = vk_sync_binary_get_type(&kk_sync_type);
+   /* madeira-bcd: with MADEIRA_KK_OPAQUE_FD=1 the semaphores share their
+    * payload through an opaque fd (kk_opaque_fd.h); otherwise the same types
+    * as before. */
+   const struct vk_sync_type *timeline_type = &kk_sync_type;
+   if (kk_opaque_fd_enabled()) {
+      pdev->sync_timeline_type = kk_sync_type;
+      pdev->sync_timeline_type.import_opaque_fd = kk_timeline_import_opaque_fd;
+      pdev->sync_timeline_type.export_opaque_fd = kk_timeline_export_opaque_fd;
+      timeline_type = &pdev->sync_timeline_type;
+   }
+   pdev->sync_binary_type = vk_sync_binary_get_type(timeline_type);
+   if (kk_opaque_fd_enabled()) {
+      pdev->sync_binary_type.sync.import_opaque_fd = kk_binary_import_opaque_fd;
+      pdev->sync_binary_type.sync.export_opaque_fd = kk_binary_export_opaque_fd;
+   }
    unsigned st_idx = 0;
-   pdev->sync_types[st_idx++] = &kk_sync_type;
+   pdev->sync_types[st_idx++] = timeline_type;
    pdev->sync_types[st_idx++] = &pdev->sync_binary_type.sync;
    pdev->sync_types[st_idx++] = NULL;
    assert(st_idx <= ARRAY_SIZE(pdev->sync_types));
@@ -1227,6 +1311,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
    return VK_SUCCESS;
 
 fail_disk_cache:
+   kk_physical_device_free_disk_cache(pdev);
    vk_physical_device_finish(&pdev->vk);
 fail_mtl_dev:
    mtl_release(pdev->mtl_dev_handle);

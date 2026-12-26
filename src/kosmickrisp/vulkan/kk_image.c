@@ -7,10 +7,15 @@
 
 #include "kk_image.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "kk_debug.h"
 #include "kk_device.h"
 #include "kk_device_memory.h"
 #include "kk_entrypoints.h"
 #include "kk_format.h"
+#include "kk_opaque_fd.h"
 #include "kk_physical_device.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
@@ -20,6 +25,30 @@
 #include "vk_enum_to_str.h"
 #include "vk_format.h"
 #include "wsi_common_private.h"
+
+/* madeira-bcd (X-Plane 12, build 673): MADEIRA_KK_SNORM_BLEND=1 reports
+ * VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT for SNORM color formats too.
+ * KosmicKrisp blends in the fragment shader (nir_lower_blend), which already
+ * handles SNORM render targets (inputs clamped to [-1, 1]); the bit is only held
+ * back while Khronos issue 4293 is open. X-Plane 12's Vulkan renderer stops with
+ * "Format r16s used as a blended color attachment but doesn't support blending
+ * capability" without it. Off (the driver as it was) unless the value is 1. */
+static bool
+kk_snorm_blend_enabled(void)
+{
+   static int enabled = -1;
+
+   if (enabled < 0) {
+      const char *s = getenv("MADEIRA_KK_SNORM_BLEND");
+      int on = s && s[0] == '1' && !s[1];
+      if (on)
+         fprintf(stderr, "[kk-snorm-blend] madeira-bcd MADEIRA_KK_SNORM_BLEND=1: "
+                         "SNORM color attachments report blending "
+                         "(nir_lower_blend blends them)\n");
+      enabled = on;
+   }
+   return enabled;
+}
 
 static VkFormatFeatureFlags2
 kk_get_image_plane_format_features(struct kk_physical_device *pdev,
@@ -66,7 +95,7 @@ kk_get_image_plane_format_features(struct kk_physical_device *pdev,
       features |= VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
       // TODO_KOSMICKRISP Support snorm formats once the following spec issue is
       // resolved: https://gitlab.khronos.org/vulkan/vulkan/-/issues/4293
-      if (!vk_format_is_snorm(vk_format))
+      if (!vk_format_is_snorm(vk_format) || kk_snorm_blend_enabled())
          features |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
    }
 
@@ -399,6 +428,12 @@ kk_GetPhysicalDeviceImageFormatProperties2(
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
          ext_mem_props = &kk_mtlheap_mem_props;
          break;
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:   /* madeira-bcd */
+         if (!kk_opaque_fd_enabled())
+            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                             "opaque fd memory needs MADEIRA_KK_OPAQUE_FD=1");
+         ext_mem_props = &kk_opaque_fd_mem_props;
+         break;
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT: {
          if (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR) {
@@ -522,6 +557,73 @@ kk_GetPhysicalDeviceSparseImageFormatProperties2(
    return;
 }
 
+/* Whether a view in format view keeps the component layout of an image in
+ * format image: the same number of components, in the same order, each of
+ * the same size. Metal needs no pixel format view usage for such a view
+ * (MTLTextureUsage.pixelFormatView: a layout differs "if the number of
+ * components differs, or if their size or order is different"), so the
+ * numeric type (UNORM, SNORM, UINT, SINT, FLOAT) and sRGB may change. */
+static bool
+kk_format_keeps_layout(enum pipe_format image, enum pipe_format view)
+{
+   if (util_format_linear(view) == util_format_linear(image))
+      return true;
+
+   const struct util_format_description *a = util_format_description(image);
+   const struct util_format_description *b = util_format_description(view);
+   if (a == NULL || b == NULL || a->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       b->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       util_format_is_depth_or_stencil(image) ||
+       util_format_is_depth_or_stencil(view))
+      return false;
+
+   if (a->block.bits != b->block.bits || a->nr_channels != b->nr_channels)
+      return false;
+
+   for (unsigned c = 0u; c < a->nr_channels; ++c) {
+      if (a->channel[c].size != b->channel[c].size ||
+          a->channel[c].shift != b->channel[c].shift)
+         return false;
+   }
+   for (unsigned c = 0u; c < 4u; ++c) {
+      if (a->swizzle[c] != b->swizzle[c])
+         return false;
+   }
+
+   return true;
+}
+
+/* Whether every view of a mutable-format image keeps the image format's
+ * component layout, as with DXVK's TYPELESS colour textures (the format list
+ * R8G8B8A8_{UNORM,SNORM,SRGB,UINT,SINT}) and its typed ones (UNORM and SRGB).
+ * The format list names the formats views may use; without one any
+ * compatible format may come, and a block-texel-view-compatible image may
+ * be viewed as an uncompressed format. */
+static bool
+kk_image_views_keep_layout(const VkImageCreateInfo *pCreateInfo)
+{
+   if (KK_DEBUG(WIDE_USAGE))
+      return false;
+
+   if (pCreateInfo->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)
+      return false;
+
+   const VkImageFormatListCreateInfo *format_list =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (format_list == NULL || format_list->viewFormatCount == 0u)
+      return false;
+
+   enum pipe_format image = vk_format_to_pipe_format(pCreateInfo->format);
+   for (uint32_t i = 0u; i < format_list->viewFormatCount; ++i) {
+      enum pipe_format view =
+         vk_format_to_pipe_format(format_list->pViewFormats[i]);
+      if (!kk_format_keeps_layout(image, view))
+         return false;
+   }
+
+   return true;
+}
+
 static VkResult
 kk_image_init(struct kk_device *dev, struct kk_image *image,
               const VkImageCreateInfo *pCreateInfo)
@@ -562,6 +664,7 @@ kk_image_init(struct kk_device *dev, struct kk_image *image,
          ycbcr_info ? ycbcr_info->planes[plane].denominator_scales[1] : 1;
       kk_image_layout_init(dev, &image->vk, vk_format_to_pipe_format(format),
                            width_scale, height_scale,
+                           kk_image_views_keep_layout(pCreateInfo),
                            &image->planes[plane].layout);
    }
 

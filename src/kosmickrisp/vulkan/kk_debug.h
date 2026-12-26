@@ -12,6 +12,12 @@ enum kk_debug {
    KK_DEBUG_MSL = 1ull << 1,
    /* Forces robustness for all shaders */
    KK_DEBUG_FORCE_ROBUSTNESS = 1ull << 2,
+   /* Count translated and cached shaders; log Metal builds over 20 ms */
+   KK_DEBUG_COMPILE = 1ull << 3,
+   /* Shader write usage for every image a transfer can write and pixel format
+    * view usage for every mutable-format image, as upstream sets them: both
+    * turn off Metal's lossless compression */
+   KK_DEBUG_WIDE_USAGE = 1ull << 4,
 };
 
 extern enum kk_debug kk_mesa_debug_flags;
