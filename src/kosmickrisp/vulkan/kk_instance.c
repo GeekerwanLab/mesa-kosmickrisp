@@ -133,7 +133,20 @@ kk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 
    static_assert(sizeof(instance->driver_build_sha) == VK_UUID_SIZE,
                  "UUID size mismatch");
-   memcpy(instance->driver_build_sha, build_id_data(note), VK_UUID_SIZE);
+   const char *strict_bid = getenv("MADEIRA_KK_STRICT_BUILD_ID");
+   if (strict_bid && !strcmp(strict_bid, "1")) {
+      memcpy(instance->driver_build_sha, build_id_data(note), VK_UUID_SIZE);
+   } else {
+      /* Stabilize driver_build_sha across local KosmicKrisp rebuilds so
+       * driverUUID, pipelineCacheUUID, and Mesa disk_cache driver_id stay
+       * constant and games like Detroit do not delete VkPipelineCache.bin. */
+      /* Bump this ABI tag whenever MSL codegen or pipeline serialization changes. */
+      static const uint8_t stable_sha[VK_UUID_SIZE] = {
+         'K','K','I','D','E','C','K','-','M','2','6','3','-','A','1', 0
+      };
+      memcpy(instance->driver_build_sha, stable_sha, VK_UUID_SIZE);
+      fprintf(stderr, "[kk-archive] using stable driver_build_sha (KKIDECK-M263-A1)\n");
+   }
 
    kk_process_debug_variable();
 
