@@ -18,6 +18,26 @@
 
 #include "util/format/u_format.h"
 
+#include <pthread.h>
+#include <stdlib.h>
+
+static pthread_once_t g_copy_batch_barrier_once = PTHREAD_ONCE_INIT;
+static bool g_copy_batch_barrier_enabled = true;
+
+static void
+kk_copy_batch_barrier_env_init(void)
+{
+   const char *env = getenv("MADEIRA_KK_COPY_BATCH_BARRIER");
+   g_copy_batch_barrier_enabled = !(env && env[0] == '0' && env[1] == '\0');
+}
+
+static bool
+kk_copy_batch_barrier_enabled(void)
+{
+   pthread_once(&g_copy_batch_barrier_once, kk_copy_batch_barrier_env_init);
+   return g_copy_batch_barrier_enabled;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
                   const VkCopyBufferInfo2 *pCopyBufferInfo)
@@ -227,36 +247,65 @@ copy_through_buffer(struct kk_cmd_buffer *cmd, struct kk_image *src,
     *
     * 1. We don't handle 3D to 2D array nor vice-versa in this path. Unsure if
     * it's even needed, can compressed textures be 3D?
-    *
-    * 2. Split into texture to buffer then buffers to texture to reduce
-    * dependencies.
     */
-   for (uint32_t slice_idx = 0;
-        slice_idx <
-        vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
-        ++slice_idx) {
-      info.mtl_data.image = src_plane->mtl_handle;
-      info.mtl_data.image_size = src_size;
-      info.mtl_data.image_origin = src_origin;
-      info.mtl_data.image_slice =
-         region->srcSubresource.baseArrayLayer + slice_idx;
-      info.mtl_data.image_level = region->srcSubresource.mipLevel;
-      info.mtl_data.buffer_offset_B = buffer_offset;
-      info.mtl_data.options = src_options;
-      mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
+   const uint32_t layer_count =
+      vk_image_subresource_layer_count(&src->vk, &region->srcSubresource);
+   if (layer_count > 1u && kk_copy_batch_barrier_enabled()) {
+      const uint64_t base_offset = buffer_offset;
+      for (uint32_t slice_idx = 0; slice_idx < layer_count; ++slice_idx) {
+         info.mtl_data.image = src_plane->mtl_handle;
+         info.mtl_data.image_size = src_size;
+         info.mtl_data.image_origin = src_origin;
+         info.mtl_data.image_slice =
+            region->srcSubresource.baseArrayLayer + slice_idx;
+         info.mtl_data.image_level = region->srcSubresource.mipLevel;
+         info.mtl_data.buffer_offset_B =
+            base_offset + (uint64_t)slice_idx * info.buffer_slice_size_B;
+         info.mtl_data.options = src_options;
+         mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
+      }
 
       mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT);
 
-      info.mtl_data.image = dst_plane->mtl_handle;
-      info.mtl_data.image_size = dst_size;
-      info.mtl_data.image_origin = dst_origin;
-      info.mtl_data.image_slice =
-         region->dstSubresource.baseArrayLayer + slice_idx;
-      info.mtl_data.image_level = region->dstSubresource.mipLevel;
-      info.mtl_data.options = dst_options;
-      mtl_copy_from_buffer_to_texture(encoder, &info.mtl_data);
+      for (uint32_t slice_idx = 0; slice_idx < layer_count; ++slice_idx) {
+         info.mtl_data.image = dst_plane->mtl_handle;
+         info.mtl_data.image_size = dst_size;
+         info.mtl_data.image_origin = dst_origin;
+         info.mtl_data.image_slice =
+            region->dstSubresource.baseArrayLayer + slice_idx;
+         info.mtl_data.image_level = region->dstSubresource.mipLevel;
+         info.mtl_data.buffer_offset_B =
+            base_offset + (uint64_t)slice_idx * info.buffer_slice_size_B;
+         info.mtl_data.options = dst_options;
+         mtl_copy_from_buffer_to_texture(encoder, &info.mtl_data);
+      }
+      buffer_offset =
+         base_offset + (uint64_t)layer_count * info.buffer_slice_size_B;
+   } else {
+      for (uint32_t slice_idx = 0; slice_idx < layer_count; ++slice_idx) {
+         info.mtl_data.image = src_plane->mtl_handle;
+         info.mtl_data.image_size = src_size;
+         info.mtl_data.image_origin = src_origin;
+         info.mtl_data.image_slice =
+            region->srcSubresource.baseArrayLayer + slice_idx;
+         info.mtl_data.image_level = region->srcSubresource.mipLevel;
+         info.mtl_data.buffer_offset_B = buffer_offset;
+         info.mtl_data.options = src_options;
+         mtl_copy_from_texture_to_buffer(encoder, &info.mtl_data);
 
-      buffer_offset += info.buffer_slice_size_B;
+         mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_BLIT, MTL_STAGE_BLIT);
+
+         info.mtl_data.image = dst_plane->mtl_handle;
+         info.mtl_data.image_size = dst_size;
+         info.mtl_data.image_origin = dst_origin;
+         info.mtl_data.image_slice =
+            region->dstSubresource.baseArrayLayer + slice_idx;
+         info.mtl_data.image_level = region->dstSubresource.mipLevel;
+         info.mtl_data.options = dst_options;
+         mtl_copy_from_buffer_to_texture(encoder, &info.mtl_data);
+
+         buffer_offset += info.buffer_slice_size_B;
+      }
    }
 
    return buffer_offset;

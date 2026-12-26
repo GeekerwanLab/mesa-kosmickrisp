@@ -7,7 +7,9 @@
 
 #include "kk_queue.h"
 
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 #include "util/u_debug.h"
 #include "kk_buffer.h"
@@ -104,18 +106,44 @@ kk_cmd_buffer_has_work(struct kk_cmd_buffer *cmd)
    return cmd->metal.cmd_buf;
 }
 
+static pthread_once_t g_batch_commit_once = PTHREAD_ONCE_INIT;
+static bool g_batch_commit_enabled = true;
+
+static void
+kk_batch_commit_env_init(void)
+{
+   const char *env = getenv("MADEIRA_KK_BATCH_COMMIT");
+   g_batch_commit_enabled = !(env && env[0] == '0' && env[1] == '\0');
+}
+
+static bool
+kk_batch_commit_enabled(void)
+{
+   pthread_once(&g_batch_commit_once, kk_batch_commit_env_init);
+   return g_batch_commit_enabled;
+}
+
+static void
+kk_queue_commit_batch(struct kk_queue *queue,
+                      mtl_command_buffer **cmds, uint32_t count,
+                      mtl_feedback_handler_callback callback, void *user_data)
+{
+   if (count == 0u)
+      return;
+
+   mtl_commit_options *options = mtl_new_commit_options();
+   mtl_commit_options_add_feedback_handler(options, callback, user_data);
+
+   mtl_command_queue_commit(queue->mtl_handle, cmds, count, options);
+   mtl_release(options);
+}
+
 static void
 kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
                 mtl_feedback_handler_callback callback, void *user_data)
 {
    assert(kk_cmd_buffer_has_work(cmd));
-
-   mtl_commit_options *options = mtl_new_commit_options();
-   mtl_commit_options_add_feedback_handler(options, callback, user_data);
-
-   mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
-                            options);
-   mtl_release(options);
+   kk_queue_commit_batch(queue, &cmd->metal.cmd_buf, 1u, callback, user_data);
 }
 
 static VkResult
@@ -247,6 +275,10 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * Otherwise, users are playing with fire. */
    kk_device_make_resources_resident(dev);
 
+   const bool batch_enabled = kk_batch_commit_enabled();
+   mtl_command_buffer *batch[64];
+   uint32_t nbatch = 0u;
+
    for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
       struct kk_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
@@ -257,8 +289,13 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
        * event after this submit. */
       const bool stand_in = cmd_buffer->drawable &&
                             wsi_metal_vti_is_stand_in(cmd_buffer->drawable);
+      const bool real_drawable = cmd_buffer->drawable && !stand_in;
 
-      if (cmd_buffer->drawable && !stand_in) {
+      if (real_drawable) {
+         if (nbatch > 0u) {
+            kk_queue_commit_batch(queue, batch, nbatch, commit_callback, dev);
+            nbatch = 0u;
+         }
          mtl_command_queue_wait_for_drawable(queue->mtl_handle,
                                              cmd_buffer->drawable);
       }
@@ -266,24 +303,45 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       /* Metal's command buffers are one time use, re-record multiple
        * submissions. */
       if (cmd_buffer->submitted) {
+         if (nbatch > 0u) {
+            kk_queue_commit_batch(queue, batch, nbatch, commit_callback, dev);
+            nbatch = 0u;
+         }
          VkResult result = rerecord_and_commit_cmd_buffer(queue, cmd_buffer);
          if (result != VK_SUCCESS)
             return result;
       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
-         kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
+         if (batch_enabled && !real_drawable) {
+            if (nbatch == 64u) {
+               kk_queue_commit_batch(queue, batch, nbatch, commit_callback, dev);
+               nbatch = 0u;
+            }
+            batch[nbatch++] = cmd_buffer->metal.cmd_buf;
+         } else {
+            kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
+         }
       }
 
       cmd_buffer->submitted = true;
 
       if (cmd_buffer->drawable) {
-         if (!stand_in)
+         if (stand_in) {
+            if (nbatch > 0u) {
+               kk_queue_commit_batch(queue, batch, nbatch, commit_callback, dev);
+               nbatch = 0u;
+            }
+         } else {
             mtl_command_queue_signal_drawable(queue->mtl_handle,
                                               cmd_buffer->drawable);
+         }
          mtl_release(cmd_buffer->drawable);
          cmd_buffer->drawable = NULL;
          kk_queue_capture_frame(queue, true);
       }
    }
+
+   if (nbatch > 0u)
+      kk_queue_commit_batch(queue, batch, nbatch, commit_callback, dev);
 
    for (uint32_t i = 0u; i < submit->signal_count; ++i) {
       struct vk_sync_signal *signal = &submit->signals[i];
