@@ -82,6 +82,14 @@ emit_sysvals(struct nir_to_msl_ctx *ctx, nir_shader *shader)
 
    unsigned i;
    BITSET_FOREACH_SET(i, shader->info.system_values_read, SYSTEM_VALUE_MAX) {
+      /* Metal rejects subgroup/simdgroup input attributes in vertex functions. */
+      if (shader->info.stage == MESA_SHADER_VERTEX &&
+          (i == SYSTEM_VALUE_SUBGROUP_SIZE ||
+           i == SYSTEM_VALUE_SUBGROUP_INVOCATION ||
+           i == SYSTEM_VALUE_NUM_SUBGROUPS ||
+           i == SYSTEM_VALUE_SUBGROUP_ID))
+         continue;
+
       const char *sysval;
       if (is_frag_with_post_depth_coverage && i == SYSTEM_VALUE_SAMPLE_MASK_IN)
          sysval = sysval_sample_mask_in_post_depth_coverage;
@@ -1203,16 +1211,24 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
       P(ctx, "));\n");
       break;
    case nir_intrinsic_load_subgroup_size:
-      P(ctx, "gl_SubGroupSize;\n");
+      P(ctx, ctx->shader->info.stage == MESA_SHADER_VERTEX
+                ? "32u;\n"
+                : "gl_SubGroupSize;\n");
       break;
    case nir_intrinsic_load_subgroup_invocation:
-      P(ctx, "gl_SubGroupInvocation;\n");
+      P(ctx, ctx->shader->info.stage == MESA_SHADER_VERTEX
+                ? "0u;\n"
+                : "gl_SubGroupInvocation;\n");
       break;
    case nir_intrinsic_load_num_subgroups:
-      P(ctx, "gl_NumSubGroups;\n");
+      P(ctx, ctx->shader->info.stage == MESA_SHADER_VERTEX
+                ? "1u;\n"
+                : "gl_NumSubGroups;\n");
       break;
    case nir_intrinsic_load_subgroup_id:
-      P(ctx, "gl_SubGroupID;\n");
+      P(ctx, ctx->shader->info.stage == MESA_SHADER_VERTEX
+                ? "0u;\n"
+                : "gl_SubGroupID;\n");
       break;
    case nir_intrinsic_load_workgroup_id:
       P(ctx, "gl_WorkGroupID;\n");
