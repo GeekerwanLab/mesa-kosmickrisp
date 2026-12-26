@@ -34,6 +34,8 @@ kk_now_ns(void)
    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
+static uint64_t g_cached_phys_mb = 0;
+
 static uint64_t
 kk_phys_footprint_mb(void)
 {
@@ -42,7 +44,36 @@ kk_phys_footprint_mb(void)
    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) !=
        KERN_SUCCESS)
       return 0;
-   return (uint64_t)(info.phys_footprint / (1024ULL * 1024ULL));
+   uint64_t mb = (uint64_t)(info.phys_footprint / (1024ULL * 1024ULL));
+   __atomic_store_n(&g_cached_phys_mb, mb, __ATOMIC_RELAXED);
+   return mb;
+}
+
+static uint64_t
+kk_phys_footprint_mb_throttled(uint64_t *ctr, uint64_t mask)
+{
+   uint64_t n = __atomic_add_fetch(ctr, 1, __ATOMIC_RELAXED);
+   uint64_t cached = __atomic_load_n(&g_cached_phys_mb, __ATOMIC_RELAXED);
+   if (cached == 0 || cached > 5500 || (n & mask) == 0ULL)
+      return kk_phys_footprint_mb();
+   return cached;
+}
+
+static pthread_once_t g_async_archive_once = PTHREAD_ONCE_INIT;
+static int g_async_archive_enabled = 1;
+
+static void
+kk_async_archive_init(void)
+{
+   const char *env = getenv("MADEIRA_KK_ASYNC_ARCHIVE");
+   g_async_archive_enabled = (env && strcmp(env, "0") == 0) ? 0 : 1;
+}
+
+static BOOL
+kk_async_archive_is_enabled(void)
+{
+   pthread_once(&g_async_archive_once, kk_async_archive_init);
+   return g_async_archive_enabled != 0;
 }
 
 static uint64_t g_lib_calls = 0;
@@ -270,7 +301,8 @@ kk_lib_cache_store(NSData *key, id<MTLLibrary> lib)
 {
    if (key == nil || lib == nil)
       return;
-   uint64_t physMB = kk_phys_footprint_mb();
+   static uint64_t store_ctr = 0;
+   uint64_t physMB = kk_phys_footprint_mb_throttled(&store_ctr, 15ULL);
    NSUInteger evicted = 0;
    pthread_mutex_lock(&g_lib_cache_lock);
    kk_lib_cache_init_locked();
@@ -351,15 +383,24 @@ kk_compile_library_rotating(id<MTL4Compiler> fallback,
    pthread_rwlock_unlock(&g_lib_comp_lock);
 
    if (doRotate) {
+      id<MTL4Compiler> old = nil;
+      uint64_t gen = 0;
+      BOOL rotated = NO;
       pthread_rwlock_wrlock(&g_lib_comp_lock);
-      uint64_t gen = __atomic_add_fetch(&g_lib_rot_count, 1, __ATOMIC_RELAXED);
-      MTL4CompilerDescriptor *cdesc = [[MTL4CompilerDescriptor new] autorelease];
-      cdesc.label = [NSString stringWithFormat:@"kk-lib-%llu", (unsigned long long)gen];
-      NSError *cerr = nil;
-      id<MTL4Compiler> fresh = [g_lib_rot_device newCompilerWithDescriptor:cdesc error:&cerr];
-      if (fresh != nil) {
-         id<MTL4Compiler> old = g_lib_rot_compiler;
-         g_lib_rot_compiler = fresh;
+      if (g_lib_rot_device != nil) {
+         gen = __atomic_add_fetch(&g_lib_rot_count, 1, __ATOMIC_RELAXED);
+         MTL4CompilerDescriptor *cdesc = [[MTL4CompilerDescriptor new] autorelease];
+         cdesc.label = [NSString stringWithFormat:@"kk-lib-%llu", (unsigned long long)gen];
+         NSError *cerr = nil;
+         id<MTL4Compiler> fresh = [g_lib_rot_device newCompilerWithDescriptor:cdesc error:&cerr];
+         if (fresh != nil) {
+            old = g_lib_rot_compiler;
+            g_lib_rot_compiler = fresh;
+            rotated = YES;
+         }
+      }
+      pthread_rwlock_unlock(&g_lib_comp_lock);
+      if (rotated) {
          [old release];
          fprintf(stderr,
                  "[kk-lib-cache] rotated lib compiler #%llu (misses=%llu phys=%lluMB)\n",
@@ -367,7 +408,6 @@ kk_compile_library_rotating(id<MTL4Compiler> fallback,
                  (unsigned long long)__atomic_load_n(&g_lib_rot_misses, __ATOMIC_RELAXED),
                  (unsigned long long)kk_phys_footprint_mb());
       }
-      pthread_rwlock_unlock(&g_lib_comp_lock);
    }
    return lib;
 }
@@ -393,9 +433,13 @@ kk_compile_library_rotating(id<MTL4Compiler> fallback,
    pthread_rwlock_t _captureLock;
    pthread_mutex_t _stateLock;
    pthread_mutex_t _flushLock;
+   pthread_cond_t _flushCond;
+   dispatch_queue_t _flushQueue;
+   BOOL _flushInFlight;
 
    NSMutableArray<id<MTL4Archive>> *_archives;
    NSArray<id<MTL4Archive>> *_snapshot;
+   NSUInteger _lastHitIndex;
 
    id<MTL4PipelineDataSetSerializer> _serializer;
    id<MTL4Compiler> _captureCompiler;
@@ -414,6 +458,8 @@ kk_compile_library_rotating(id<MTL4Compiler> fallback,
    uint64_t _missNs;
    uint64_t _missLookupNs;
    uint64_t _lastLogTotal;
+   uint64_t _asyncFlushes;
+   uint64_t _backpressureWaits;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device dirPath:(NSString *)dirPath;
 - (id<MTLRenderPipelineState>)newRenderPipelineWithDescriptor:(MTL4RenderPipelineDescriptor *)desc
@@ -555,8 +601,10 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
    }
 
    _snapshot = [_archives copy];
-   if (_archives.count > 0)
+   if (_archives.count > 0) {
+      _lastHitIndex = _archives.count - 1;
       __atomic_fetch_add(&g_archive_chunks, (uint64_t)_archives.count, __ATOMIC_RELAXED);
+   }
    fprintf(stderr,
            "[kk-archive] loaded %lu chunk(s) (%.1f MB) from %s (chunk=%lu max=%llu MB)\n",
            (unsigned long)_archives.count,
@@ -577,6 +625,8 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
    pthread_rwlock_init(&_captureLock, NULL);
    pthread_mutex_init(&_stateLock, NULL);
    pthread_mutex_init(&_flushLock, NULL);
+   pthread_cond_init(&_flushCond, NULL);
+   _flushQueue = dispatch_queue_create("com.madeira.kk.archive-flush", DISPATCH_QUEUE_SERIAL);
 
    _chunkLimit = kk_env_ulong("MADEIRA_KK_ARCHIVE_CHUNK", 1024, 0, 16384);
    NSUInteger maxMB = kk_env_ulong("MADEIRA_KK_ARCHIVE_MAX_MB", 12288, 64, 65536);
@@ -610,6 +660,14 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
 
 - (void)dealloc
 {
+   pthread_mutex_lock(&_stateLock);
+   while (_flushInFlight)
+      pthread_cond_wait(&_flushCond, &_stateLock);
+   pthread_mutex_unlock(&_stateLock);
+   if (_flushQueue) {
+      dispatch_release(_flushQueue);
+      _flushQueue = nil;
+   }
    if (_serializer) {
       [_serializer release];
       _serializer = nil;
@@ -625,6 +683,7 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
    [_dirPath release];
    [_device release];
    pthread_rwlock_destroy(&_captureLock);
+   pthread_cond_destroy(&_flushCond);
    pthread_mutex_destroy(&_stateLock);
    pthread_mutex_destroy(&_flushLock);
    [super dealloc];
@@ -705,76 +764,13 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
       [self flushForce:NO];
 }
 
-- (void)flushForce:(BOOL)force
+- (void)_writeDetachedSerializer:(id<MTL4PipelineDataSetSerializer>)oldSer
+                        compiler:(id<MTL4Compiler>)oldComp
+                           count:(NSUInteger)count
+                        chunkIdx:(NSUInteger)chunkIdx
+                        bytesNow:(uint64_t)bytesNow
 {
-   if (!_enabled)
-      return;
-
-   pthread_mutex_lock(&_stateLock);
-   NSUInteger threshold = force ? 1 : _chunkLimit;
-   BOOL need = (_pendingCount >= threshold && !_diskCapReached);
-   pthread_mutex_unlock(&_stateLock);
-   if (!need)
-      return;
-
-   if (pthread_mutex_trylock(&_flushLock) != 0) {
-      if (!force)
-         return;
-      pthread_mutex_lock(&_flushLock);
-   }
-
    @autoreleasepool {
-      pthread_mutex_lock(&_stateLock);
-      need = (_pendingCount >= threshold && !_diskCapReached);
-      uint64_t bytesNow = _flushedBytes;
-      pthread_mutex_unlock(&_stateLock);
-      if (!need) {
-         pthread_mutex_unlock(&_flushLock);
-         return;
-      }
-
-      if (bytesNow >= _maxBytes) {
-         pthread_mutex_lock(&_stateLock);
-         _diskCapReached = YES;
-         pthread_mutex_unlock(&_stateLock);
-         fprintf(stderr, "[kk-archive] disk cap reached (%.1f MB); stopping capture\n",
-                 bytesNow / (1024.0 * 1024.0));
-         pthread_rwlock_wrlock(&_captureLock);
-         [_serializer release];
-         _serializer = nil;
-         [_captureCompiler release];
-         _captureCompiler = nil;
-         pthread_rwlock_unlock(&_captureLock);
-         pthread_mutex_unlock(&_flushLock);
-         return;
-      }
-
-      /* Detach old serializer/compiler under write lock so workers resume immediately. */
-      id<MTL4PipelineDataSetSerializer> oldSer = nil;
-      id<MTL4Compiler> oldComp = nil;
-      NSUInteger count = 0;
-      NSUInteger chunkIdx = 0;
-
-      pthread_rwlock_wrlock(&_captureLock);
-      pthread_mutex_lock(&_stateLock);
-      count = _pendingCount;
-      chunkIdx = _nextChunkIndex++;
-      _pendingCount = 0;
-      pthread_mutex_unlock(&_stateLock);
-
-      oldSer = _serializer;
-      oldComp = _captureCompiler;
-      _serializer = nil;
-      _captureCompiler = nil;
-
-      if (!__atomic_load_n(&g_archive_exiting, __ATOMIC_RELAXED) &&
-          bytesNow < _maxBytes) {
-         [self _createCaptureCompilerLocked:&_serializer
-                                   compiler:&_captureCompiler
-                                      index:chunkIdx + 1];
-      }
-      pthread_rwlock_unlock(&_captureLock);
-
       if (oldSer != nil && count > 0) {
          uint64_t physBefore = kk_phys_footprint_mb();
          uint64_t t0 = kk_now_ns();
@@ -835,6 +831,7 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
                   __atomic_fetch_add(&g_archive_chunks, 1, __ATOMIC_RELAXED);
                   [_snapshot release];
                   _snapshot = [_archives copy];
+                  __atomic_store_n(&_lastHitIndex, _archives.count - 1, __ATOMIC_RELAXED);
                }
                totalChunks = _archives.count;
                pthread_mutex_unlock(&_stateLock);
@@ -874,7 +871,106 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
       }
    }
 
-   pthread_mutex_unlock(&_flushLock);
+   pthread_mutex_lock(&_stateLock);
+   _flushInFlight = NO;
+   pthread_cond_broadcast(&_flushCond);
+   pthread_mutex_unlock(&_stateLock);
+}
+
+- (void)flushForce:(BOOL)force
+{
+   if (!_enabled)
+      return;
+
+   BOOL useAsync = !force && kk_async_archive_is_enabled() && _flushQueue != nil;
+   NSUInteger threshold = force ? 1 : _chunkLimit;
+
+   pthread_mutex_lock(&_stateLock);
+   if (force) {
+      /* Drain any in-flight async flush first so bytesNow and archives are final. */
+      while (_flushInFlight)
+         pthread_cond_wait(&_flushCond, &_stateLock);
+   } else if (_flushInFlight) {
+      /* Single in-flight backpressure: wait only at 2x chunk limit or > 6500 MB. */
+      BOOL backpressure = !_diskCapReached &&
+                          (_pendingCount >= _chunkLimit * 2 ||
+                           kk_phys_footprint_mb() > 6500);
+      if (!backpressure) {
+         pthread_mutex_unlock(&_stateLock);
+         return;
+      }
+      _backpressureWaits++;
+      while (_flushInFlight)
+         pthread_cond_wait(&_flushCond, &_stateLock);
+   }
+
+   BOOL need = (_pendingCount >= threshold && !_diskCapReached);
+   if (!need) {
+      pthread_mutex_unlock(&_stateLock);
+      return;
+   }
+   uint64_t bytesNow = _flushedBytes;
+   if (bytesNow >= _maxBytes) {
+      _diskCapReached = YES;
+      pthread_mutex_unlock(&_stateLock);
+      fprintf(stderr, "[kk-archive] disk cap reached (%.1f MB); stopping capture\n",
+              bytesNow / (1024.0 * 1024.0));
+      pthread_rwlock_wrlock(&_captureLock);
+      [_serializer release];
+      _serializer = nil;
+      [_captureCompiler release];
+      _captureCompiler = nil;
+      pthread_rwlock_unlock(&_captureLock);
+      return;
+   }
+   /* Claim the single flush slot before releasing _stateLock. */
+   _flushInFlight = YES;
+   pthread_mutex_unlock(&_stateLock);
+
+   /* Detach old serializer/compiler under write lock so workers resume immediately. */
+   id<MTL4PipelineDataSetSerializer> oldSer = nil;
+   id<MTL4Compiler> oldComp = nil;
+   NSUInteger count = 0;
+   NSUInteger chunkIdx = 0;
+
+   pthread_rwlock_wrlock(&_captureLock);
+   pthread_mutex_lock(&_stateLock);
+   count = _pendingCount;
+   chunkIdx = _nextChunkIndex++;
+   _pendingCount = 0;
+   pthread_mutex_unlock(&_stateLock);
+
+   oldSer = _serializer;
+   oldComp = _captureCompiler;
+   _serializer = nil;
+   _captureCompiler = nil;
+
+   if (!__atomic_load_n(&g_archive_exiting, __ATOMIC_RELAXED) &&
+       bytesNow < _maxBytes) {
+      [self _createCaptureCompilerLocked:&_serializer
+                                compiler:&_captureCompiler
+                                   index:chunkIdx + 1];
+   }
+   pthread_rwlock_unlock(&_captureLock);
+
+   if (useAsync && !__atomic_load_n(&g_archive_exiting, __ATOMIC_RELAXED)) {
+      pthread_mutex_lock(&_stateLock);
+      _asyncFlushes++;
+      pthread_mutex_unlock(&_stateLock);
+      dispatch_async(_flushQueue, ^{
+         [self _writeDetachedSerializer:oldSer
+                               compiler:oldComp
+                                  count:count
+                               chunkIdx:chunkIdx
+                               bytesNow:bytesNow];
+      });
+   } else {
+      [self _writeDetachedSerializer:oldSer
+                            compiler:oldComp
+                               count:count
+                            chunkIdx:chunkIdx
+                            bytesNow:bytesNow];
+   }
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineWithDescriptor:(MTL4RenderPipelineDescriptor *)desc
@@ -883,11 +979,19 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
 {
    uint64_t t0 = kk_now_ns();
    NSArray<id<MTL4Archive>> *snap = [self _copySnapshot];
-   if (snap.count > 0) {
-      for (id<MTL4Archive> arch in snap) {
+   NSUInteger snapCount = snap.count;
+   if (snapCount > 0) {
+      NSUInteger start = __atomic_load_n(&_lastHitIndex, __ATOMIC_RELAXED);
+      if (start >= snapCount)
+         start = snapCount - 1;
+      for (NSUInteger step = 0; step < snapCount; step++) {
+         NSUInteger idx = (start + snapCount - step) % snapCount;
+         id<MTL4Archive> arch = snap[idx];
          id<MTLRenderPipelineState> hit =
             [arch newRenderPipelineStateWithDescriptor:desc error:NULL];
          if (hit != nil) {
+            if (idx != start)
+               __atomic_store_n(&_lastHitIndex, idx, __ATOMIC_RELAXED);
             uint64_t dt = kk_now_ns() - t0;
             [snap release];
             [self _noteResultHit:YES hitNs:dt missNs:0 missLookupNs:0];
@@ -925,11 +1029,19 @@ kk_env_ulong(const char *name, NSUInteger def, NSUInteger minVal, NSUInteger max
 {
    uint64_t t0 = kk_now_ns();
    NSArray<id<MTL4Archive>> *snap = [self _copySnapshot];
-   if (snap.count > 0) {
-      for (id<MTL4Archive> arch in snap) {
+   NSUInteger snapCount = snap.count;
+   if (snapCount > 0) {
+      NSUInteger start = __atomic_load_n(&_lastHitIndex, __ATOMIC_RELAXED);
+      if (start >= snapCount)
+         start = snapCount - 1;
+      for (NSUInteger step = 0; step < snapCount; step++) {
+         NSUInteger idx = (start + snapCount - step) % snapCount;
+         id<MTL4Archive> arch = snap[idx];
          id<MTLComputePipelineState> hit =
             [arch newComputePipelineStateWithDescriptor:desc error:NULL];
          if (hit != nil) {
+            if (idx != start)
+               __atomic_store_n(&_lastHitIndex, idx, __ATOMIC_RELAXED);
             uint64_t dt = kk_now_ns() - t0;
             [snap release];
             [self _noteResultHit:YES hitNs:dt missNs:0 missLookupNs:0];
